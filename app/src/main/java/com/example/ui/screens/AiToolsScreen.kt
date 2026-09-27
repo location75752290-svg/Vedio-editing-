@@ -112,6 +112,9 @@ data class AiToolData(
 fun AiToolsScreen(
     onOpenRemoveBg: () -> Unit = {},
     onOpenVideoEditor: (android.net.Uri, String) -> Unit = { _, _ -> },
+    onOpenTextToVideo: () -> Unit = {},
+    onOpenAIDirector: () -> Unit = {},
+    onOpenCharacterBible: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -120,6 +123,24 @@ fun AiToolsScreen(
     var activeToolWorkspace by remember { mutableStateOf<AiToolData?>(null) }
 
     val aiToolsList = listOf(
+        AiToolData(
+            id = "ai_director_8",
+            title = "AI Director Studio 8.0",
+            description = "Intelligent Final Cut Engine: Story coherence audit, visual continuity check, pacing rhythm, and quality gate.",
+            badge = "STUDIO 8.0",
+            icon = Icons.Default.MovieFilter,
+            accentColor = Color(0xFF00E5FF),
+            tags = listOf("Final Cut Engine", "Continuity Audit", "Master Loudness", "Quality Gate")
+        ),
+        AiToolData(
+            id = "character_bible",
+            title = "Character Bible Pro",
+            description = "Maintain character continuity across all scenes with lock keys, attire, and emotional states.",
+            badge = "CONTINUITY",
+            icon = Icons.Default.Face,
+            accentColor = Color(0xFF9D4EDD),
+            tags = listOf("Cast Consistency", "Voiceprint", "Lock Tags")
+        ),
         AiToolData(
             id = "avatar",
             title = "AI Avatar Creator",
@@ -483,6 +504,12 @@ fun AiToolsScreen(
                         .clickable {
                             if (tool.id == "bg_remover") {
                                 onOpenRemoveBg()
+                            } else if (tool.id == "text_to_video") {
+                                onOpenTextToVideo()
+                            } else if (tool.id == "ai_director" || tool.id == "ai_director_8") {
+                                onOpenAIDirector()
+                            } else if (tool.id == "character_bible") {
+                                onOpenCharacterBible()
                             } else {
                                 selectedToolForModal = tool
                             }
@@ -656,6 +683,10 @@ fun AiToolsScreen(
                         selectedToolForModal = null
                         if (toolData.id == "bg_remover") {
                             onOpenRemoveBg()
+                        } else if (toolData.id == "ai_director") {
+                            onOpenAIDirector()
+                        } else if (toolData.id == "character_bible") {
+                            onOpenCharacterBible()
                         } else {
                             activeToolWorkspace = toolData
                         }

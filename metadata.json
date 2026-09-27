@@ -1,6 +1,6 @@
 {
   "name": "StoryForge",
-  "description": "CapCut-style AI Video Editing App with Multi-Track Timeline, Auto Captions, Background Remover, Newton Dynamics & 4K Background Exporter",
+  "description": "AI Director Studio 8.0 & Complete Basic Editing Toolkit with non-destructive trim, split, crop, rotate, flip, speed, volume, filters, color adjustments, text, stickers, transitions, multi-track timeline, and undo/redo.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

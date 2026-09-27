@@ -82,8 +82,8 @@ fun TemplatesScreen(
     var selectedTemplateForPreview by remember { mutableStateOf<VideoTemplateItem?>(null) }
 
     val categories = listOf(
-        "Trending", "YouTube", "TikTok", "Instagram",
-        "Business", "Gaming", "Cinematic", "Wedding"
+        "Trending", "TikTok/Reels", "YouTube Shorts", "Cinematic",
+        "Travel", "Gaming", "Motivational", "Beat Sync", "Photo Slideshow"
     )
 
     val allTemplates = listOf(
@@ -98,8 +98,8 @@ fun TemplatesScreen(
         ),
         VideoTemplateItem(
             id = "2",
-            title = "Sunset Vlog Beat Sync",
-            category = "Trending",
+            title = "Sunset Vlog Beat Drop",
+            category = "Beat Sync",
             duration = "00:28",
             ratio = "9:16",
             likes = "98K",
@@ -107,17 +107,17 @@ fun TemplatesScreen(
         ),
         VideoTemplateItem(
             id = "3",
-            title = "Tech Product Unboxing",
-            category = "YouTube",
-            duration = "01:00",
-            ratio = "16:9",
+            title = "Tech Product Shorts",
+            category = "YouTube Shorts",
+            duration = "00:45",
+            ratio = "9:16",
             likes = "65K",
             imageRes = R.drawable.thumb_cyberpunk_1785491147932
         ),
         VideoTemplateItem(
             id = "4",
-            title = "Fast Cuts Reel Promo",
-            category = "TikTok",
+            title = "Fast Cuts Viral Reel",
+            category = "TikTok/Reels",
             duration = "00:12",
             ratio = "9:16",
             likes = "210K",
@@ -125,6 +125,15 @@ fun TemplatesScreen(
         ),
         VideoTemplateItem(
             id = "5",
+            title = "Epic Mountain Expedition",
+            category = "Travel",
+            duration = "00:30",
+            ratio = "9:16",
+            likes = "115K",
+            imageRes = R.drawable.thumb_sunset_1785491163192
+        ),
+        VideoTemplateItem(
+            id = "6",
             title = "Gaming Highlight Montage",
             category = "Gaming",
             duration = "00:45",
@@ -133,12 +142,21 @@ fun TemplatesScreen(
             imageRes = R.drawable.thumb_cyberpunk_1785491147932
         ),
         VideoTemplateItem(
-            id = "6",
-            title = "Wedding Romance Memories",
-            category = "Wedding",
-            duration = "01:30",
-            ratio = "16:9",
-            likes = "45K",
+            id = "7",
+            title = "Rise & Grind Mindset",
+            category = "Motivational",
+            duration = "00:20",
+            ratio = "9:16",
+            likes = "175K",
+            imageRes = R.drawable.thumb_cyberpunk_1785491147932
+        ),
+        VideoTemplateItem(
+            id = "8",
+            title = "Memories Dynamic Slideshow",
+            category = "Photo Slideshow",
+            duration = "00:35",
+            ratio = "9:16",
+            likes = "92K",
             imageRes = R.drawable.thumb_sunset_1785491163192
         )
     )

@@ -151,6 +151,21 @@ fun HomeScreen(
     onOpenPhotoPicker: () -> Unit = {},
     onOpenPhotoEditor: (Uri?) -> Unit = {},
     onOpenDemoVideo: () -> Unit = {},
+    onNavigateToSmartCut: () -> Unit = {},
+    onNavigateToCreatorHub: () -> Unit = {},
+    onNavigateToMotionTracking: () -> Unit = {},
+    onNavigateToObjectRemover: () -> Unit = {},
+    onNavigateToAutoReframe: () -> Unit = {},
+    onNavigateToColorLab: () -> Unit = {},
+    onNavigateToAudioLab: () -> Unit = {},
+    onNavigateToSpeedRamp: () -> Unit = {},
+    onNavigateToMasking: () -> Unit = {},
+    onNavigateToTransitions: () -> Unit = {},
+    onNavigateToEffects: () -> Unit = {},
+    onNavigateToTextToVideo: () -> Unit = {},
+    onNavigateToAIDirector: () -> Unit = {},
+    onNavigateToCharacterBible: () -> Unit = {},
+    onNavigateToBasicEditor: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = androidx.compose.ui.platform.LocalContext.current
@@ -195,6 +210,7 @@ fun HomeScreen(
     )
 
     val aiToolsPreviews = listOf(
+        AiToolPreviewData("AI Director 8.0", "STUDIO", Color(0xFF00E5FF)),
         AiToolPreviewData("AI Avatar Creator", "NEW", RadiantPink),
         AiToolPreviewData("Auto Captions", "POPULAR", ElectricBlue),
         AiToolPreviewData("Magic Eraser", "PRO", DeepPurple),
@@ -241,133 +257,10 @@ fun HomeScreen(
             .padding(bottom = 100.dp)
     ) {
         // Top App Bar Header with Logo & Naeem Developer Profile
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 20.dp, vertical = 14.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                // App Logo Icon with Glow
-                Box(
-                    modifier = Modifier
-                        .size(38.dp)
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(
-                            Brush.linearGradient(listOf(ElectricBlue, DeepPurple))
-                        )
-                        .padding(2.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Image(
-                        painter = painterResource(id = R.drawable.ic_vision_cut_1787138156155),
-                        contentDescription = "VisionCutAI App Icon",
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .clip(RoundedCornerShape(10.dp))
-                    )
-                }
-
-                Spacer(modifier = Modifier.width(10.dp))
-
-                Text(
-                    text = "VisionCut ",
-                    color = TextPrimary,
-                    fontSize = 20.sp,
-                    fontWeight = FontWeight.Bold
-                )
-                Text(
-                    text = "AI",
-                    color = ElectricBlue,
-                    fontSize = 20.sp,
-                    fontWeight = FontWeight.Bold
-                )
-            }
-
-            // Top-Right Header: Naeem Developer + Small Verified Badge + Glowing Profile Avatar
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                Column(horizontalAlignment = Alignment.End) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            text = "Naeem Developer",
-                            color = TextPrimary,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Icon(
-                            imageVector = Icons.Default.Verified,
-                            contentDescription = "Verified",
-                            tint = ElectricBlue,
-                            modifier = Modifier.size(15.dp)
-                        )
-                    }
-                    Text(
-                        text = "Pro AI Creator",
-                        color = RadiantPink,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                }
-
-                // Premium Glowing Profile Avatar
-                Box(
-                    modifier = Modifier
-                        .size(42.dp)
-                        .scale(glowScale)
-                        .clip(CircleShape)
-                        .background(
-                            Brush.linearGradient(
-                                listOf(ElectricBlue, RadiantPink, DeepPurple)
-                            )
-                        )
-                        .padding(2.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Image(
-                        painter = painterResource(id = R.drawable.img_naeem_avatar_1785498908988),
-                        contentDescription = "Naeem Developer Avatar",
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .clip(CircleShape)
-                    )
-                }
-            }
-        }
+        HomeScreenTopHeader(glowScale = glowScale)
 
         // Search Bar Preview Card
-        GlassCard(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 20.dp),
-            shape = RoundedCornerShape(20.dp),
-            backgroundColor = CharcoalSurface
-        ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 12.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Icon(
-                    imageVector = Icons.Default.Search,
-                    contentDescription = "Search",
-                    tint = TextMuted,
-                    modifier = Modifier.size(20.dp)
-                )
-                Text(
-                    text = "  Search AI tools, templates, projects...",
-                    color = TextMuted,
-                    fontSize = 14.sp
-                )
-            }
-        }
+        HomeScreenSearchBar()
 
         Spacer(modifier = Modifier.height(14.dp))
 
@@ -449,254 +342,27 @@ fun HomeScreen(
 
         Spacer(modifier = Modifier.height(14.dp))
 
-        // ==========================================
         // ⚡ 1-Tap Quick Pro Studio Tools Bar
-        // ==========================================
-        Column(modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp)) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 22.dp, vertical = 2.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(
-                        imageVector = Icons.Default.AutoAwesome,
-                        contentDescription = null,
-                        tint = RadiantPink,
-                        modifier = Modifier.size(14.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(
-                        text = "Quick Launch Pro Studio",
-                        color = TextPrimary,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                }
-                Text(
-                    text = "Tap to Test 🚀",
-                    color = ElectricBlue,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.SemiBold
-                )
-            }
-
-            Spacer(modifier = Modifier.height(8.dp))
-
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 20.dp),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                // 1. CapCut 50+ FX
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(16.dp))
-                        .background(
-                            Brush.horizontalGradient(listOf(RadiantPink.copy(alpha = 0.25f), DeepPurple.copy(alpha = 0.35f)))
-                        )
-                        .border(1.dp, RadiantPink.copy(alpha = 0.6f), RoundedCornerShape(16.dp))
-                        .clickable { onOpenDemoVideo() }
-                        .padding(horizontal = 14.dp, vertical = 10.dp)
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Box(
-                            modifier = Modifier
-                                .size(28.dp)
-                                .clip(CircleShape)
-                                .background(RadiantPink),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.AutoAwesome,
-                                contentDescription = null,
-                                tint = Color.White,
-                                modifier = Modifier.size(16.dp)
-                            )
-                        }
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Column {
-                            Text("50+ CapCut FX", color = TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                            Text("Glitch • Shake • RGB", color = RadiantPink, fontSize = 10.sp)
-                        }
-                    }
-                }
-
-                // 2. Urdu Shayari
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(16.dp))
-                        .background(
-                            Brush.horizontalGradient(listOf(ElectricBlue.copy(alpha = 0.25f), DeepPurple.copy(alpha = 0.35f)))
-                        )
-                        .border(1.dp, ElectricBlue.copy(alpha = 0.6f), RoundedCornerShape(16.dp))
-                        .clickable { onOpenDemoVideo() }
-                        .padding(horizontal = 14.dp, vertical = 10.dp)
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Box(
-                            modifier = Modifier
-                                .size(28.dp)
-                                .clip(CircleShape)
-                                .background(ElectricBlue),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.FormatQuote,
-                                contentDescription = null,
-                                tint = Color.White,
-                                modifier = Modifier.size(16.dp)
-                            )
-                        }
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Column {
-                            Text("Urdu Shayari 📜", color = TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                            Text("Love • Sad • Poetry", color = ElectricBlue, fontSize = 10.sp)
-                        }
-                    }
-                }
-
-                // 3. Photo Editor
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(16.dp))
-                        .background(
-                            Brush.horizontalGradient(listOf(DeepPurple.copy(alpha = 0.35f), CharcoalSurfaceVariant))
-                        )
-                        .border(1.dp, DeepPurple.copy(alpha = 0.6f), RoundedCornerShape(16.dp))
-                        .clickable { onOpenPhotoEditor(null) }
-                        .padding(horizontal = 14.dp, vertical = 10.dp)
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Box(
-                            modifier = Modifier
-                                .size(28.dp)
-                                .clip(CircleShape)
-                                .background(DeepPurple),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Image,
-                                contentDescription = null,
-                                tint = Color.White,
-                                modifier = Modifier.size(16.dp)
-                            )
-                        }
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Column {
-                            Text("Photo Studio 📸", color = TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                            Text("PicsArt Pro • 15 Filters", color = TextSecondary, fontSize = 10.sp)
-                        }
-                    }
-                }
-
-                // 4. Auto Captions
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(16.dp))
-                        .background(
-                            Brush.horizontalGradient(listOf(NeonIndigo.copy(alpha = 0.35f), CharcoalSurfaceVariant))
-                        )
-                        .border(1.dp, NeonIndigo.copy(alpha = 0.6f), RoundedCornerShape(16.dp))
-                        .clickable { onOpenDemoVideo() }
-                        .padding(horizontal = 14.dp, vertical = 10.dp)
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Box(
-                            modifier = Modifier
-                                .size(28.dp)
-                                .clip(CircleShape)
-                                .background(NeonIndigo),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.ClosedCaption,
-                                contentDescription = null,
-                                tint = Color.White,
-                                modifier = Modifier.size(16.dp)
-                            )
-                        }
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Column {
-                            Text("Auto Captions 🎙️", color = TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                            Text("Karaoke Subtitles", color = TextSecondary, fontSize = 10.sp)
-                        }
-                    }
-                }
-
-                // 5. BG Remover
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(16.dp))
-                        .background(
-                            Brush.horizontalGradient(listOf(Color(0xFF00E676).copy(alpha = 0.25f), CharcoalSurfaceVariant))
-                        )
-                        .border(1.dp, Color(0xFF00E676).copy(alpha = 0.6f), RoundedCornerShape(16.dp))
-                        .clickable { onNavigateToRemoveBg() }
-                        .padding(horizontal = 14.dp, vertical = 10.dp)
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Box(
-                            modifier = Modifier
-                                .size(28.dp)
-                                .clip(CircleShape)
-                                .background(Color(0xFF00E676)),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.BlurLinear,
-                                contentDescription = null,
-                                tint = Color.Black,
-                                modifier = Modifier.size(16.dp)
-                            )
-                        }
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Column {
-                            Text("BG Remover ✂️", color = TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                            Text("Instant AI Cutout", color = Color(0xFF00E676), fontSize = 10.sp)
-                        }
-                    }
-                }
-
-                // 6. Multi-Track Timeline
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(16.dp))
-                        .background(
-                            Brush.horizontalGradient(listOf(Color(0xFFFFAB00).copy(alpha = 0.25f), CharcoalSurfaceVariant))
-                        )
-                        .border(1.dp, Color(0xFFFFAB00).copy(alpha = 0.6f), RoundedCornerShape(16.dp))
-                        .clickable { onNewProjectClick() }
-                        .padding(horizontal = 14.dp, vertical = 10.dp)
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Box(
-                            modifier = Modifier
-                                .size(28.dp)
-                                .clip(CircleShape)
-                                .background(Color(0xFFFFAB00)),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Layers,
-                                contentDescription = null,
-                                tint = Color.Black,
-                                modifier = Modifier.size(16.dp)
-                            )
-                        }
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Column {
-                            Text("Timeline Studio 🎞️", color = TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                            Text("Multi-Track & PiP", color = Color(0xFFFFAB00), fontSize = 10.sp)
-                        }
-                    }
-                }
-            }
-        }
+        HomeScreenQuickStudioRow(
+            onNavigateToTextToVideo = onNavigateToTextToVideo,
+            onNavigateToMotionTracking = onNavigateToMotionTracking,
+            onNavigateToObjectRemover = onNavigateToObjectRemover,
+            onNavigateToAutoReframe = onNavigateToAutoReframe,
+            onNavigateToColorLab = onNavigateToColorLab,
+            onNavigateToAudioLab = onNavigateToAudioLab,
+            onNavigateToSpeedRamp = onNavigateToSpeedRamp,
+            onNavigateToMasking = onNavigateToMasking,
+            onNavigateToTransitions = onNavigateToTransitions,
+            onNavigateToEffects = onNavigateToEffects,
+            onNavigateToSmartCut = onNavigateToSmartCut,
+            onNavigateToCreatorHub = onNavigateToCreatorHub,
+            onOpenDemoVideo = onOpenDemoVideo,
+            onOpenUrduEditor = onOpenDemoVideo,
+            onOpenPhotoEditor = onOpenPhotoEditor,
+            onNavigateToRemoveBg = onNavigateToRemoveBg,
+            onNewProjectClick = onNewProjectClick,
+            onNavigateToBasicEditor = onNavigateToBasicEditor
+        )
 
         Spacer(modifier = Modifier.height(10.dp))
 
@@ -1394,6 +1060,132 @@ fun HomeScreen(
                                     )
                                 }
                             }
+                        }
+                    }
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(16.dp))
+
+        // ==========================================
+        // AI DIRECTOR STUDIO 6.0 (FLAGSHIP SUITE)
+        // ==========================================
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp)
+        ) {
+            GlassCard(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(24.dp),
+                backgroundColor = CharcoalSurface,
+                borderColor = Color(0xFF00E5FF).copy(alpha = 0.8f),
+                borderWidth = 1.5.dp
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(18.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Box(
+                                modifier = Modifier
+                                    .size(42.dp)
+                                    .clip(CircleShape)
+                                    .background(
+                                        Brush.sweepGradient(
+                                            listOf(Color(0xFF00E5FF), Color(0xFF9D4EDD), Color(0xFFFF2A85), Color(0xFF00E5FF))
+                                        )
+                                    ),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.AutoAwesome,
+                                    contentDescription = null,
+                                    tint = Color.White,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Column {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text(
+                                        text = "AI DIRECTOR STUDIO 6.0",
+                                        color = Color.White,
+                                        fontSize = 15.sp,
+                                        fontWeight = FontWeight.Black
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .background(Color(0xFF9D4EDD).copy(alpha = 0.3f))
+                                            .padding(horizontal = 5.dp, vertical = 2.dp)
+                                    ) {
+                                        Text("NEW", color = Color(0xFF9D4EDD), fontSize = 9.sp, fontWeight = FontWeight.Bold)
+                                    }
+                                }
+                                Text(
+                                    text = "Automated Cinematic Planning • Bible • Shots",
+                                    color = Color(0xFF00E5FF),
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+                    }
+
+                    Text(
+                        text = "Full-scale director workspace: 3-Act story structure, Character Bible continuity, 22+ cinematic shot types, and -14 LUFS beat-synced mastering.",
+                        color = TextSecondary,
+                        fontSize = 12.sp,
+                        lineHeight = 16.sp
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Button(
+                            onClick = onNavigateToAIDirector,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = Color(0xFF00E5FF),
+                                contentColor = Color.Black
+                            ),
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .weight(1.2f)
+                                .height(44.dp)
+                                .testTag("home_launch_ai_director")
+                        ) {
+                            Icon(Icons.Default.MovieFilter, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Launch Studio", fontSize = 12.sp, fontWeight = FontWeight.Black)
+                        }
+
+                        Button(
+                            onClick = onNavigateToCharacterBible,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = CharcoalSurfaceVariant,
+                                contentColor = Color.White
+                            ),
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(44.dp)
+                                .border(1.dp, Color(0xFF9D4EDD).copy(alpha = 0.6f), RoundedCornerShape(14.dp))
+                                .testTag("home_launch_character_bible")
+                        ) {
+                            Icon(Icons.Default.Face, contentDescription = null, modifier = Modifier.size(16.dp), tint = Color(0xFF9D4EDD))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Char Bible", fontSize = 12.sp, fontWeight = FontWeight.Bold)
                         }
                     }
                 }

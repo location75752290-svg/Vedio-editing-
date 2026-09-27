@@ -26,6 +26,15 @@ val ProBadgeStart = Color(0xFFF59E0B)
 val ProBadgeEnd = Color(0xFFEC4899)
 val SuccessGreen = Color(0xFF10B981)
 
+// VisionCut Studio Pro Colors
+val NeonCyan = Color(0xFF00E5FF)
+val CyberPurple = Color(0xFFB388FF)
+val AmberGold = Color(0xFFFFD700)
+val ObsidianCard = Color(0xFF141419)
+val ObsidianCardAlt = Color(0xFF1A1A24)
+val RoseRed = Color(0xFFFF5252)
+val EmeraldGreen = Color(0xFF00E676)
+
 // Gradients
 val PrimaryGradient = Brush.horizontalGradient(
     colors = listOf(ElectricBlue, NeonIndigo, DeepPurple)

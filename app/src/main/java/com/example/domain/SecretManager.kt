@@ -14,6 +14,7 @@ object SecretManager {
     private const val TAG = "SecretManager"
 
     private const val FILE_GEMINI = "secrets_gemini.json"
+    private const val FILE_VIDEO = "secrets_video.json"
     private const val FILE_PIXABAY = "secrets_pixabay.json"
     private const val FILE_PEXELS = "secrets_pexels.json"
     private const val FILE_FIREBASE = "secrets_firebase.json"
@@ -39,7 +40,7 @@ object SecretManager {
             val jsonObject = JSONObject(jsonString)
             if (jsonObject.has(jsonKey)) {
                 val value = jsonObject.getString(jsonKey).trim()
-                if (value.isNotEmpty() && !value.startsWith("PASTE_YOUR_") && !value.startsWith("YOUR_")) {
+                if (value.isNotEmpty() && !value.startsWith("PASTE_YOUR_") && !value.startsWith("YOUR_") && !value.startsWith("MY_")) {
                     cachedSecrets[cacheKey] = value
                     value
                 } else {
@@ -55,9 +56,40 @@ object SecretManager {
     }
 
     /**
-     * Returns the Gemini API Key from secrets_gemini.json
+     * Returns the Video AI Provider API Key.
+     * Checks BuildConfig first, then secrets_video.json, then falls back to secrets_gemini.json.
+     */
+    fun getVideoApiKey(context: Context): String? {
+        try {
+            val buildConfigKey = com.example.BuildConfig.GEMINI_API_KEY
+            if (buildConfigKey.isNotBlank() && !buildConfigKey.startsWith("MY_") && !buildConfigKey.startsWith("PASTE_YOUR_") && !buildConfigKey.startsWith("YOUR_")) {
+                return buildConfigKey
+            }
+            val googleApiKey = com.example.BuildConfig.GOOGLE_API_KEY
+            if (googleApiKey.isNotBlank() && !googleApiKey.startsWith("MY_") && !googleApiKey.startsWith("PASTE_YOUR_") && !googleApiKey.startsWith("YOUR_")) {
+                return googleApiKey
+            }
+        } catch (_: Exception) {}
+
+        return getSecret(context, FILE_VIDEO, "video_api_key")
+            ?: getGeminiApiKey(context)
+    }
+
+    /**
+     * Returns the Gemini API Key from BuildConfig or secrets_gemini.json
      */
     fun getGeminiApiKey(context: Context): String? {
+        try {
+            val buildConfigKey = com.example.BuildConfig.GEMINI_API_KEY
+            if (buildConfigKey.isNotBlank() && !buildConfigKey.startsWith("MY_") && !buildConfigKey.startsWith("PASTE_YOUR_") && !buildConfigKey.startsWith("YOUR_")) {
+                return buildConfigKey
+            }
+            val googleApiKey = com.example.BuildConfig.GOOGLE_API_KEY
+            if (googleApiKey.isNotBlank() && !googleApiKey.startsWith("MY_") && !googleApiKey.startsWith("PASTE_YOUR_") && !googleApiKey.startsWith("YOUR_")) {
+                return googleApiKey
+            }
+        } catch (_: Exception) {}
+
         return getSecret(context, FILE_GEMINI, "gemini_api_key")
     }
 
@@ -88,6 +120,7 @@ object SecretManager {
     fun hasValidKey(context: Context, service: ApiService): Boolean {
         return when (service) {
             ApiService.GEMINI -> !getGeminiApiKey(context).isNullOrBlank()
+            ApiService.VIDEO -> !getVideoApiKey(context).isNullOrBlank()
             ApiService.PIXABAY -> !getPixabayApiKey(context).isNullOrBlank()
             ApiService.PEXELS -> !getPexelsApiKey(context).isNullOrBlank()
             ApiService.FIREBASE -> !getFirebaseConfig(context).isNullOrBlank()
@@ -96,6 +129,7 @@ object SecretManager {
 
     enum class ApiService {
         GEMINI,
+        VIDEO,
         PIXABAY,
         PEXELS,
         FIREBASE

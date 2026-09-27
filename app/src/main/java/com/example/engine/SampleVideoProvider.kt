@@ -29,45 +29,61 @@ object SampleVideoProvider {
 
     fun getSampleVideoFile(context: Context): File {
         val sampleFile = File(context.filesDir, SAMPLE_FILE_NAME)
-        if (sampleFile.exists() && sampleFile.length() > 5000) {
+        if (sampleFile.exists() && sampleFile.length() > 50_000) {
             return sampleFile
         }
+        // 1. Try extracting high-definition bundled MP4 asset first (0ms latency, zero hardware strain)
+        if (extractAssetDemoVideo(context, sampleFile)) {
+            return sampleFile
+        }
+        // 2. Hardware generation fallback
         return try {
             generateLocalDemoVideo(context, sampleFile)
             sampleFile
         } catch (e: Exception) {
-            try {
-                createMinimalSampleVideo(context, sampleFile)
-            } catch (ex: Exception) {
-                // Ignore
-            }
+            Log.w(TAG, "Failed to generate video via MediaCodec", e)
             sampleFile
         }
     }
 
     /**
      * Returns a valid, local URI for a sample video.
-     * Generates a smooth 5-second 1080x1920 MP4 if not already present.
+     * Uses bundled high-definition MP4 asset or generates smooth video.
      */
     fun getOrCreateDemoVideoUri(context: Context): Uri {
         val sampleFile = File(context.filesDir, SAMPLE_FILE_NAME)
-        if (sampleFile.exists() && sampleFile.length() > 5000) {
+        if (sampleFile.exists() && sampleFile.length() > 50_000) {
+            return Uri.fromFile(sampleFile)
+        }
+
+        if (extractAssetDemoVideo(context, sampleFile)) {
             return Uri.fromFile(sampleFile)
         }
 
         return try {
             generateLocalDemoVideo(context, sampleFile)
-            Uri.fromFile(sampleFile)
-        } catch (e: Exception) {
-            Log.e(TAG, "Error generating demo video via MediaCodec, creating minimal MP4 fallback", e)
-            try {
-                createMinimalSampleVideo(context, sampleFile)
+            if (sampleFile.exists() && sampleFile.length() > 10_000) {
                 Uri.fromFile(sampleFile)
-            } catch (ex: Exception) {
-                Log.e(TAG, "Fallback minimal video failed", ex)
-                // Reliable public CDN fallback with standard browser headers
+            } else {
                 Uri.parse("https://storage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4")
             }
+        } catch (e: Exception) {
+            Log.e(TAG, "Error generating demo video, using fallback URI", e)
+            Uri.parse("https://storage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4")
+        }
+    }
+
+    private fun extractAssetDemoVideo(context: Context, outputFile: File): Boolean {
+        return try {
+            context.assets.open(SAMPLE_FILE_NAME).use { input ->
+                FileOutputStream(outputFile).use { output ->
+                    input.copyTo(output)
+                }
+            }
+            outputFile.exists() && outputFile.length() > 50_000
+        } catch (e: Exception) {
+            Log.w(TAG, "Asset demo video not found or extraction error", e)
+            false
         }
     }
 
@@ -106,6 +122,7 @@ object SampleVideoProvider {
         val muxer = MediaMuxer(outputFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
         var trackIndex = -1
         var muxerStarted = false
+        var samplesWritten = 0
         val bufferInfo = MediaCodec.BufferInfo()
 
         try {
@@ -194,20 +211,22 @@ object SampleVideoProvider {
                 inputSurface.unlockCanvasAndPost(canvas)
 
                 // Drain Encoder output to Muxer while retaining muxerStarted & trackIndex state
-                val (updatedTrackIdx, updatedMuxerStarted) = drainEncoder(
-                    encoder, muxer, bufferInfo, false, trackIndex, muxerStarted
+                val (updatedTrackIdx, updatedMuxerStarted, updatedSamples) = drainEncoder(
+                    encoder, muxer, bufferInfo, false, trackIndex, muxerStarted, samplesWritten
                 )
                 trackIndex = updatedTrackIdx
                 muxerStarted = updatedMuxerStarted
+                samplesWritten = updatedSamples
             }
 
             // Signal End of Stream
             encoder.signalEndOfInputStream()
-            val (finalTrackIdx, finalMuxerStarted) = drainEncoder(
-                encoder, muxer, bufferInfo, true, trackIndex, muxerStarted
+            val (finalTrackIdx, finalMuxerStarted, finalSamples) = drainEncoder(
+                encoder, muxer, bufferInfo, true, trackIndex, muxerStarted, samplesWritten
             )
             trackIndex = finalTrackIdx
             muxerStarted = finalMuxerStarted
+            samplesWritten = finalSamples
 
         } finally {
             try {
@@ -221,11 +240,19 @@ object SampleVideoProvider {
                 Log.w(TAG, "Error releasing encoder", e)
             }
             try {
-                if (muxerStarted) {
+                if (muxerStarted && samplesWritten > 0) {
                     muxer.stop()
+                } else {
+                    Log.w(TAG, "Skipping muxer.stop() because 0 samples were written")
+                    if (outputFile.exists()) {
+                        outputFile.delete()
+                    }
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "Error stopping muxer", e)
+                if (outputFile.exists()) {
+                    outputFile.delete()
+                }
             }
             try {
                 muxer.release()
@@ -246,10 +273,12 @@ object SampleVideoProvider {
         bufferInfo: MediaCodec.BufferInfo,
         endOfStream: Boolean,
         initialTrackIndex: Int,
-        initialMuxerStarted: Boolean
-    ): Pair<Int, Boolean> {
+        initialMuxerStarted: Boolean,
+        initialSamplesWritten: Int
+    ): Triple<Int, Boolean, Int> {
         var trackIdx = initialTrackIndex
         var muxerStarted = initialMuxerStarted
+        var samplesWritten = initialSamplesWritten
         var emptyCycles = 0
 
         while (true) {
@@ -275,6 +304,7 @@ object SampleVideoProvider {
                         encodedData.position(bufferInfo.offset)
                         encodedData.limit(bufferInfo.offset + bufferInfo.size)
                         muxer.writeSampleData(trackIdx, encodedData, bufferInfo)
+                        samplesWritten++
                     }
                     encoder.releaseOutputBuffer(status, false)
                     if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
@@ -283,14 +313,22 @@ object SampleVideoProvider {
                 }
             }
         }
-        return Pair(trackIdx, muxerStarted)
+        return Triple(trackIdx, muxerStarted, samplesWritten)
     }
 
     private fun createMinimalSampleVideo(context: Context, outputFile: File) {
-        // Creates a placeholder file if hardware encoding is not supported on the host
-        if (!outputFile.exists() || outputFile.length() == 0L) {
-            FileOutputStream(outputFile).use { fos ->
-                fos.write(byteArrayOf(0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x6d, 0x70, 0x34, 0x32))
+        if (!extractAssetDemoVideo(context, outputFile)) {
+            // Safe fallback if asset copy fails
+            if (!outputFile.exists() || outputFile.length() == 0L) {
+                try {
+                    context.assets.open(SAMPLE_FILE_NAME).use { input ->
+                        FileOutputStream(outputFile).use { output ->
+                            input.copyTo(output)
+                        }
+                    }
+                } catch (e: Exception) {
+                    Log.w(TAG, "Fallback asset extraction failed", e)
+                }
             }
         }
     }
