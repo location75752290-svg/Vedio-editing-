@@ -2,6 +2,7 @@ package com.visioncut.domain
 
 import android.content.Context
 import android.util.Log
+import com.example.domain.SecretManager as CanonicalSecretManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
@@ -85,21 +86,23 @@ class StoryRepository(private val context: Context) {
             val requestBody = requestJson.toString()
                 .toRequestBody("application/json; charset=utf-8".toMediaType())
 
-            val url = "$API_BASE_URL/$GEMINI_MODEL:generateContent?key=$apiKey"
+            val url = "$API_BASE_URL/$GEMINI_MODEL:generateContent"
 
             val request = Request.Builder()
                 .url(url)
+                .header("x-goog-api-key", apiKey)
                 .post(requestBody)
                 .build()
 
-            val response = httpClient.newCall(request).execute()
-            val responseBodyString = response.body?.string()
-
-            if (!response.isSuccessful || responseBodyString.isNullOrEmpty()) {
-                Log.e(TAG, "Gemini API error: HTTP ${response.code}, body: $responseBodyString")
-                return@withContext Result.failure(
-                    RuntimeException("Gemini API call failed with HTTP ${response.code}: $responseBodyString")
-                )
+            val responseBodyString = httpClient.newCall(request).execute().use { response ->
+                val body = response.body?.string()
+                if (!response.isSuccessful || body.isNullOrEmpty()) {
+                    Log.e(TAG, "Gemini API error: HTTP ${response.code}")
+                    return@withContext Result.failure(
+                        RuntimeException("Gemini API call failed with HTTP ${response.code}")
+                    )
+                }
+                body
             }
 
             val parsedResponse = JSONObject(responseBodyString)
@@ -136,8 +139,9 @@ class StoryRepository(private val context: Context) {
                 )
             )
         } catch (e: Exception) {
-            Log.e(TAG, "Error generating story: ${e.message}", e)
-            Result.failure(e)
+            val safeMsg = CanonicalSecretManager.redactSensitive(e.message, apiKey).ifBlank { "Story generation failed" }
+            Log.e(TAG, "Error generating story: $safeMsg (${e::class.java.simpleName})")
+            Result.failure(RuntimeException(safeMsg))
         }
     }
 }

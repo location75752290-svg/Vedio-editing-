@@ -623,47 +623,23 @@ class VideoEditorEngine {
     }
 
     /**
-     * Dispatch AI Tool Task with real progress emulation & pipeline hook points
+     * Legacy stub: reports honestly that AI tool processing is not wired to an on-device/cloud renderer.
      */
     suspend fun executeAiTool(tool: AiToolSpec): Flow<Float> = flow {
-        _engineState.value = ProcessingState.Processing(tool.name, 0f, "Initializing neural pipeline...")
-        emit(0.05f)
-        delay(300)
-
-        _engineState.value = ProcessingState.Processing(tool.name, 0.25f, "Analyzing frame vectors with TFLite & ML Kit...")
-        emit(0.25f)
-        delay(400)
-
-        _engineState.value = ProcessingState.Processing(tool.name, 0.65f, "Applying ${tool.name} neural transformation...")
-        emit(0.65f)
-        delay(500)
-
-        _engineState.value = ProcessingState.Processing(tool.name, 0.90f, "Rendering high-precision output buffer...")
-        emit(0.90f)
-        delay(300)
-
-        _engineState.value = ProcessingState.Completed("content://visioncut/result_${tool.id}.mp4", tool.name)
-        emit(1.0f)
+        _engineState.value = ProcessingState.Error(
+            "${tool.name} is not connected to an automated media renderer yet. Use the supported Video Editor tools instead."
+        )
+        emit(0f)
     }
 
     /**
-     * Start 4K / 8K / 60-120fps Rendering Pipeline
+     * Legacy stub: directs callers to real Media3 Transformer rendering instead of simulating HEVC encoding.
      */
     suspend fun startRenderExport(settings: ExportSettings): Flow<Float> = flow {
-        val taskName = "Exporting ${settings.resolution} @ ${settings.frameRate}fps"
-        _engineState.value = ProcessingState.Processing(taskName, 0.0f, "Preparing FFmpeg Hardware Accelerator...")
-        emit(0.0f)
-        delay(250)
-
-        for (p in 1..100) {
-            val progress = p / 100f
-            val msg = if (p < 40) "Encoding video frames (HEVC 10-bit)..." else if (p < 80) "Applying HDR tone curve & color grade..." else "Finalizing audio muxing & container..."
-            _engineState.value = ProcessingState.Processing(taskName, progress, msg)
-            emit(progress)
-            delay(35)
-        }
-
-        _engineState.value = ProcessingState.Completed("content://visioncut/export_${System.currentTimeMillis()}.mp4", taskName)
+        _engineState.value = ProcessingState.Error(
+            "Direct export for ${settings.resolution} @ ${settings.frameRate}fps is disabled here. Export real media via VideoEditorScreen (Media3 Transformer)."
+        )
+        emit(0f)
     }
 
     fun resetState() {

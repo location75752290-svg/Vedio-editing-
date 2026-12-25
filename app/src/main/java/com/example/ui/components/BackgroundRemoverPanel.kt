@@ -4,6 +4,9 @@ import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.rememberCoroutineScope
+import com.example.engine.MediaUriManager
+import kotlinx.coroutines.launch
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -75,17 +78,22 @@ fun BackgroundRemoverPanel(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
 
     val greenAccent = Color(0xFF00E676)
     val cyanAccent = Color(0xFF00E5FF)
     val purpleAccent = Color(0xFFB388FF)
 
     val imagePickerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.GetContent()
+        contract = ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
         if (uri != null) {
-            onConfigChange(config.copy(mode = "replace_image", replaceBgUri = uri, enabled = true))
-            Toast.makeText(context, "Background image selected", Toast.LENGTH_SHORT).show()
+            scope.launch {
+                val persisted = MediaUriManager.persistOrCopyMediaUri(context, uri, "images")
+                onConfigChange(config.copy(mode = "replace_image", replaceBgUri = persisted.effectiveUri, enabled = true))
+                val msg = persisted.warningMessage ?: "Background image selected"
+                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+            }
         }
     }
 
@@ -281,7 +289,7 @@ fun BackgroundRemoverPanel(
                                     )
                                     .clickable {
                                         if (modeKey == "replace_image") {
-                                            imagePickerLauncher.launch("image/*")
+                                            imagePickerLauncher.launch(arrayOf("image/*"))
                                         } else {
                                             onConfigChange(config.copy(mode = modeKey))
                                         }

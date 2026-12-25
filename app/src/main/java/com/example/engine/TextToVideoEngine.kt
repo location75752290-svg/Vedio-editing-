@@ -3,7 +3,6 @@ package com.example.engine
 import android.content.Context
 import android.util.Log
 import com.example.domain.db.AppDatabase
-import com.example.domain.db.TextToVideoProjectEntity
 import com.example.domain.model.CameraDirectionType
 import com.example.domain.model.ScriptAnalysisData
 import com.example.domain.model.TextToVideoProject
@@ -15,10 +14,13 @@ import com.example.domain.model.TtvVoiceProfile
 import com.example.domain.model.VideoPromptCategory
 import com.example.domain.model.VideoVisualStyle
 import com.example.domain.model.VisionCutProjectData
+import com.example.domain.repository.RepositoryResult
+import com.example.domain.repository.VisionCutRepository
 import com.google.gson.Gson
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -46,6 +48,8 @@ class TextToVideoEngine(private val context: Context) {
 
     private val gson = Gson()
     private val database = AppDatabase.getDatabase(context)
+    private val repository = VisionCutRepository(context)
+    private val persistenceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     val providerRegistry = ProviderRegistry(context)
     val assetCache = TextToVideoAssetCache(context)
     val motionEngine = ImageToVideoMotionEngine(context)
@@ -72,6 +76,27 @@ class TextToVideoEngine(private val context: Context) {
 
     suspend fun assembleProjectTimeline(project: TextToVideoProject): VisionCutProjectData {
         return assemblyEngine.assembleVideoProject(project)
+    }
+
+    suspend fun loadExistingProject(projectId: String): RepositoryResult<TextToVideoProject?> {
+        return repository.getTextToVideoProjectById(projectId)
+    }
+
+    fun buildScriptAnalysisSummary(project: TextToVideoProject): ScriptAnalysisData {
+        return ScriptAnalysisData(
+            title = project.title,
+            hook = project.scenes.firstOrNull()?.narrationText?.takeIf { it.isNotBlank() }
+                ?: "Engage viewer in first 2 seconds",
+            introduction = project.rawPrompt.ifBlank { "Story sequence" },
+            mainThemes = listOf("Vision", project.visualStyle.displayName),
+            musicMood = project.musicConfig.mood,
+            sfxSuggestions = project.scenes.mapNotNull { it.sfxSuggestion.takeIf { s -> s.isNotBlank() } }
+                .distinct()
+                .ifEmpty { listOf("Cinematic Whoosh") },
+            callToAction = project.scenes.lastOrNull()?.narrationText?.takeIf { it.isNotBlank() }
+                ?: "Experience the vision",
+            scenes = project.scenes
+        )
     }
 
     fun pauseActiveGeneration() {
@@ -392,8 +417,18 @@ class TextToVideoEngine(private val context: Context) {
         )
         onSessionUpdate(currentSession)
 
+        val resolvedTitle = if (
+            project.title.isBlank() ||
+            project.title == "Untitled AI Video" ||
+            project.title == "Cinematic Breakthrough"
+        ) {
+            storyboardData.title.ifBlank { project.title }
+        } else {
+            project.title
+        }
+
         val assembledProject = project.copy(
-            title = storyboardData.title,
+            title = resolvedTitle,
             scenes = updatedScenes,
             status = if (failedCount == 0) TtvProjectStatus.READY_FOR_EXPORT else TtvProjectStatus.DRAFT,
             progressPercent = if (failedCount == 0) 100 else 85,
@@ -428,8 +463,8 @@ class TextToVideoEngine(private val context: Context) {
         )
         onSessionUpdate(currentSession)
 
-        // Final Save to Room
-        saveProjectSnapshotToDb(assembledProject)
+        // Final Save to Room (clears matching pre-generation draft atomically inside transaction)
+        saveProjectSnapshotToDb(assembledProject, clearMatchingAutoDraft = true)
         assetCache.saveSessionMetadata(currentSession)
 
         Pair(assembledProject, timelineData)
@@ -621,7 +656,9 @@ class TextToVideoEngine(private val context: Context) {
     ): Pair<TextToVideoProject, AiMixResult> {
         val audioProEngine = AudioProEngine()
         val (mixedProject, mixResult) = audioProEngine.runAiMix(project, onProgress)
-        saveProjectSnapshotToDb(mixedProject)
+        persistenceScope.launch {
+            saveProjectSnapshotToDb(mixedProject)
+        }
         return Pair(mixedProject, mixResult)
     }
 
@@ -675,23 +712,14 @@ class TextToVideoEngine(private val context: Context) {
         val recommendations = mutableListOf<String>()
         val items = mutableListOf<com.example.domain.model.QualityAuditItem>()
 
-        // 1. Audio Levels & Normalization Check
+        // 1. Audio Levels & Normalization Check (LUFS metering not implemented)
         val hasVoiceFiles = project.scenes.any { assetCache.getSceneVoiceFile(project.id, it.id).exists() }
-        if (hasVoiceFiles && project.musicConfig.autoDucking) {
-            items.add(
-                com.example.domain.model.QualityAuditItem(
-                    category = "Audio Mastering",
-                    status = com.example.domain.model.QualityStatus.PASS,
-                    title = "Audio Levels & Normalization",
-                    details = "Clamped to -14 LUFS broadcast standard; sidechain auto-ducking active (-15dB)."
-                )
-            )
-        } else if (project.musicConfig.volume > 0.6f && !project.musicConfig.autoDucking) {
+        if (project.musicConfig.volume > 0.6f && !project.musicConfig.autoDucking) {
             items.add(
                 com.example.domain.model.QualityAuditItem(
                     category = "Audio Mastering",
                     status = com.example.domain.model.QualityStatus.WARNING,
-                    title = "Audio Levels & Normalization",
+                    title = "Audio Levels & Normalization (Not Verified)",
                     details = "Music volume is loud (${(project.musicConfig.volume * 100).toInt()}%) without auto-ducking during narration.",
                     fixActionDescription = "Enable auto-ducking on background score to prevent frequency masking."
                 )
@@ -701,9 +729,9 @@ class TextToVideoEngine(private val context: Context) {
             items.add(
                 com.example.domain.model.QualityAuditItem(
                     category = "Audio Mastering",
-                    status = com.example.domain.model.QualityStatus.PASS,
-                    title = "Audio Levels & Normalization",
-                    details = "Audio balanced across master tracks."
+                    status = com.example.domain.model.QualityStatus.WARNING,
+                    title = "Audio Levels & Loudness (Not Verified)",
+                    details = "Integrated -14 LUFS metering and true-peak limiting are not measured automatically."
                 )
             )
         }
@@ -716,9 +744,9 @@ class TextToVideoEngine(private val context: Context) {
                 items.add(
                     com.example.domain.model.QualityAuditItem(
                         category = "Voice Sync",
-                        status = com.example.domain.model.QualityStatus.PASS,
-                        title = "Kinetic Subtitles & Speech Sync",
-                        details = "Subtitles 100% word-synchronized with synthesized speech envelopes."
+                        status = com.example.domain.model.QualityStatus.WARNING,
+                        title = "Kinetic Subtitles (Duration-Estimated)",
+                        details = "Voice files exist, but forced speech-alignment timing is not executed automatically."
                     )
                 )
             } else {
@@ -749,13 +777,24 @@ class TextToVideoEngine(private val context: Context) {
             (!video.exists() || video.length() < 1000) && (!image.exists() || image.length() < 1000) && scene.generatedMediaUri.isBlank()
         }
 
-        if (scenesMissingMedia.isEmpty()) {
+        if (project.scenes.isEmpty()) {
             items.add(
                 com.example.domain.model.QualityAuditItem(
                     category = "Video Assets",
-                    status = com.example.domain.model.QualityStatus.PASS,
-                    title = "Visual Frame Continuity",
-                    details = "Zero blank or empty frames detected across all cuts."
+                    status = com.example.domain.model.QualityStatus.ERROR,
+                    title = "No Scenes Available",
+                    details = "Project has zero scenes to export.",
+                    fixActionDescription = "Add and generate at least one scene before export."
+                )
+            )
+            recommendations.add("Add and generate at least one scene before export.")
+        } else if (scenesMissingMedia.isEmpty()) {
+            items.add(
+                com.example.domain.model.QualityAuditItem(
+                    category = "Video Assets",
+                    status = com.example.domain.model.QualityStatus.WARNING,
+                    title = "Scene Assets Present (Black Frames Not Verified)",
+                    details = "All scenes reference media files; decoded luminance/black-frame scanning is not executed."
                 )
             )
         } else {
@@ -773,7 +812,7 @@ class TextToVideoEngine(private val context: Context) {
 
         // 4. Pacing Score
         val hasShortScenes = project.scenes.any { it.durationSeconds < 2.5f }
-        val pacingScore = if (scenesMissingMedia.isNotEmpty()) 6.5f else if (hasShortScenes) 8.2f else 9.6f
+        val pacingScore = if (project.scenes.isEmpty() || scenesMissingMedia.isNotEmpty()) 6.5f else if (hasShortScenes) 8.2f else 9.6f
         if (hasShortScenes) {
             items.add(
                 com.example.domain.model.QualityAuditItem(
@@ -791,7 +830,7 @@ class TextToVideoEngine(private val context: Context) {
                     category = "Pacing",
                     status = com.example.domain.model.QualityStatus.PASS,
                     title = "Scene Pacing & Retention",
-                    details = "Balanced rhythm (${totalSec.toInt()}s total duration) optimized for viewer retention."
+                    details = "Balanced rhythm (${totalSec.toInt()}s total duration) across scenes."
                 )
             )
         }
@@ -800,8 +839,8 @@ class TextToVideoEngine(private val context: Context) {
             isAudited = true,
             items = items,
             hasAudioClipping = false,
-            isVoiceMusicBalanced = true,
-            captionSyncStatus = "100% Word-Accurate",
+            isVoiceMusicBalanced = !hasVoiceFiles || project.musicConfig.autoDucking,
+            captionSyncStatus = if (scenesWithNarration.isEmpty()) "No Narration" else "Duration-Estimated (Not Verified)",
             emptyFramesDetected = scenesMissingMedia.size,
             pacingScore = pacingScore,
             recommendations = recommendations
@@ -826,7 +865,9 @@ class TextToVideoEngine(private val context: Context) {
                 fadeOutMs = 1200L
             )
         )
-        saveProjectSnapshotToDb(polishedProject)
+        persistenceScope.launch {
+            saveProjectSnapshotToDb(polishedProject)
+        }
         return polishedProject
     }
 
@@ -859,30 +900,37 @@ class TextToVideoEngine(private val context: Context) {
         )
     }
 
-    private fun saveProjectSnapshotToDb(project: TextToVideoProject) {
-        try {
-            val entity = TextToVideoProjectEntity(
-                id = project.id,
-                title = project.title,
-                rawPrompt = project.rawPrompt,
-                categoryName = project.promptCategory.name,
-                visualStyleName = project.visualStyle.name,
-                aspectRatioName = project.aspectRatio.name,
-                statusName = project.status.name,
-                sceneCount = project.scenes.size,
-                projectJson = gson.toJson(project),
-                lastModifiedMs = System.currentTimeMillis()
-            )
-            CoroutineScope(Dispatchers.IO).launch {
-                database.textToVideoDao().insertProject(entity)
+    private suspend fun saveProjectSnapshotToDb(
+        project: TextToVideoProject,
+        clearMatchingAutoDraft: Boolean = false
+    ) {
+        when (val result = repository.saveTextToVideoProject(project, clearMatchingAutoDraft = clearMatchingAutoDraft)) {
+            is RepositoryResult.Success -> Unit
+            is RepositoryResult.Error -> {
+                Log.w(TAG, "Failed to persist project snapshot to repository: ${result.message}", result.cause)
             }
-        } catch (e: Exception) {
-            Log.w(TAG, "Failed to persist project snapshot to Room", e)
         }
     }
 
     /**
-     * Enqueue background video generation job into WorkManager and Room
+     * Suspend-safe background video generation enqueue via [GenerationJobScheduler].
+     * Persists a `QUEUED` Room record and request metadata before enqueueing unique work.
+     */
+    suspend fun enqueueBackgroundSceneGenerationResult(
+        projectId: String,
+        scene: TextToVideoScene,
+        style: String,
+        aspectRatio: String,
+        scheduler: GenerationJobScheduler = GenerationJobScheduler(context)
+    ): Result<String> = scheduler.enqueueSceneGeneration(
+        projectId = projectId,
+        scene = scene,
+        style = style,
+        aspectRatio = aspectRatio
+    )
+
+    /**
+     * Enqueue background video generation job into Room and WorkManager via [GenerationJobScheduler].
      */
     fun enqueueBackgroundSceneGeneration(
         projectId: String,
@@ -890,29 +938,19 @@ class TextToVideoEngine(private val context: Context) {
         style: String,
         aspectRatio: String
     ): String {
-        val jobId = "job_bg_${UUID.randomUUID().toString().take(10)}"
-        val workRequest = androidx.work.OneTimeWorkRequestBuilder<VideoGenerationWorker>()
-            .setInputData(
-                androidx.work.workDataOf(
-                    VideoGenerationWorker.KEY_JOB_ID to jobId,
-                    VideoGenerationWorker.KEY_PROJECT_ID to projectId,
-                    VideoGenerationWorker.KEY_SCENE_ID to scene.id,
-                    VideoGenerationWorker.KEY_PROMPT to scene.visualDescription,
-                    VideoGenerationWorker.KEY_STYLE to style,
-                    VideoGenerationWorker.KEY_RATIO to aspectRatio,
-                    VideoGenerationWorker.KEY_DURATION to scene.durationSeconds,
-                    VideoGenerationWorker.KEY_CAMERA to scene.cameraDirection.displayName
-                )
-            )
-            .build()
-        androidx.work.WorkManager.getInstance(context).enqueue(workRequest)
-        return jobId
+        return kotlinx.coroutines.runBlocking(Dispatchers.IO) {
+            enqueueBackgroundSceneGenerationResult(projectId, scene, style, aspectRatio)
+                .getOrThrow()
+        }
     }
 
     /**
-     * Recovers active generation jobs from Room on app launch/restart
+     * Reconciles interrupted generation jobs against WorkManager and returns remaining active jobs.
      */
-    suspend fun recoverActiveJobs(): List<com.example.domain.db.VideoGenerationJobEntity> = withContext(Dispatchers.IO) {
+    suspend fun recoverActiveJobs(
+        scheduler: GenerationJobScheduler = GenerationJobScheduler(context)
+    ): List<com.example.domain.db.VideoGenerationJobEntity> = withContext(Dispatchers.IO) {
+        scheduler.reconcileInterruptedJobs()
         database.videoGenerationJobDao().getActiveJobs()
     }
 

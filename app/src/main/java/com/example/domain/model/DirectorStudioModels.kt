@@ -218,6 +218,19 @@ data class ProjectSnapshot(
 )
 
 /**
+ * Serializable full state captured inside an AI Director Studio snapshot.
+ */
+data class DirectorStudioSnapshotState(
+    val schemaVersion: Int = 1,
+    val projectId: String,
+    val brief: DirectorBrief,
+    val characters: List<CharacterProfile> = emptyList(),
+    val storyboardPlan: DirectorStoryboardPlan,
+    val isStyleLocked: Boolean = true,
+    val savedAtMs: Long = System.currentTimeMillis()
+)
+
+/**
  * Alternative Scene variation for Smart Scene Alternatives.
  */
 data class SceneAlternative(

@@ -5,10 +5,11 @@ import android.util.Log
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.InputStreamReader
+import java.util.concurrent.ConcurrentHashMap
 
 /**
- * SecretManager reads API keys and configuration safely from assets JSON files.
- * It provides fallback mechanisms and runtime checks to ensure safe execution.
+ * Canonical SecretManager reading API keys and configuration from BuildConfig or
+ * optional assets JSON files. Never logs secret values or raw exception payloads.
  */
 object SecretManager {
     private const val TAG = "SecretManager"
@@ -19,17 +20,55 @@ object SecretManager {
     private const val FILE_PEXELS = "secrets_pexels.json"
     private const val FILE_FIREBASE = "secrets_firebase.json"
 
-    private val cachedSecrets = mutableMapOf<String, String>()
+    private val cachedSecrets = ConcurrentHashMap<String, String>()
+
+    private val QUERY_KEY_REGEX = Regex("([?&](?:key|api_key|apiKey|access_token|token)=)[^&\\s\"')]+", RegexOption.IGNORE_CASE)
+    private val BEARER_REGEX = Regex("(Bearer\\s+)[A-Za-z0-9._\\-]+", RegexOption.IGNORE_CASE)
+    private val HEADER_KEY_REGEX = Regex("((?:x-goog-api-key|xi-api-key)\\s*[:=]\\s*)[^\\s,\"';}]+", RegexOption.IGNORE_CASE)
+    private val GOOGLE_KEY_PATTERN = Regex("AIza[0-9A-Za-z_\\-]{20,}")
+
+    /**
+     * Returns true when a secret candidate is blank or matches a known template placeholder.
+     */
+    fun isPlaceholder(value: String?): Boolean {
+        val trimmed = value?.trim().orEmpty()
+        return trimmed.isEmpty() ||
+            trimmed.startsWith("PASTE_YOUR_", ignoreCase = true) ||
+            trimmed.startsWith("YOUR_", ignoreCase = true) ||
+            trimmed.startsWith("MY_", ignoreCase = true)
+    }
+
+    /**
+     * Redacts API keys, bearer tokens, auth headers, and query-string credentials from
+     * log lines, exception messages, and user-facing error text.
+     */
+    fun redactSensitive(message: String?, knownSecret: String? = null): String {
+        if (message.isNullOrBlank()) return ""
+        var sanitized = message
+        if (!knownSecret.isNullOrBlank() && knownSecret.length >= 6) {
+            sanitized = sanitized.replace(knownSecret, "[REDACTED]")
+        }
+        sanitized = QUERY_KEY_REGEX.replace(sanitized, "$1[REDACTED]")
+        sanitized = BEARER_REGEX.replace(sanitized, "$1[REDACTED]")
+        sanitized = HEADER_KEY_REGEX.replace(sanitized, "$1[REDACTED]")
+        sanitized = GOOGLE_KEY_PATTERN.replace(sanitized, "[REDACTED]")
+        return sanitized
+    }
+
+    /**
+     * Clears in-memory cached secret values.
+     */
+    fun clearCache() {
+        cachedSecrets.clear()
+    }
 
     /**
      * Reads a key from an asset JSON file.
-     * Returns null if file is missing, empty, or contains default placeholder.
+     * Returns null if file is missing, empty, or contains a default placeholder.
      */
     fun getSecret(context: Context, fileName: String, jsonKey: String): String? {
         val cacheKey = "$fileName:$jsonKey"
-        if (cachedSecrets.containsKey(cacheKey)) {
-            return cachedSecrets[cacheKey]
-        }
+        cachedSecrets[cacheKey]?.let { return it }
 
         return try {
             val jsonString = context.assets.open(fileName).use { inputStream ->
@@ -40,7 +79,7 @@ object SecretManager {
             val jsonObject = JSONObject(jsonString)
             if (jsonObject.has(jsonKey)) {
                 val value = jsonObject.getString(jsonKey).trim()
-                if (value.isNotEmpty() && !value.startsWith("PASTE_YOUR_") && !value.startsWith("YOUR_") && !value.startsWith("MY_")) {
+                if (!isPlaceholder(value)) {
                     cachedSecrets[cacheKey] = value
                     value
                 } else {
@@ -50,7 +89,7 @@ object SecretManager {
                 null
             }
         } catch (e: Exception) {
-            Log.w(TAG, "Could not load secret from assets/$fileName: ${e.message}")
+            Log.w(TAG, "Secret unavailable in assets/$fileName (${e::class.java.simpleName})")
             null
         }
     }
@@ -62,11 +101,11 @@ object SecretManager {
     fun getVideoApiKey(context: Context): String? {
         try {
             val buildConfigKey = com.example.BuildConfig.GEMINI_API_KEY
-            if (buildConfigKey.isNotBlank() && !buildConfigKey.startsWith("MY_") && !buildConfigKey.startsWith("PASTE_YOUR_") && !buildConfigKey.startsWith("YOUR_")) {
+            if (!isPlaceholder(buildConfigKey)) {
                 return buildConfigKey
             }
             val googleApiKey = com.example.BuildConfig.GOOGLE_API_KEY
-            if (googleApiKey.isNotBlank() && !googleApiKey.startsWith("MY_") && !googleApiKey.startsWith("PASTE_YOUR_") && !googleApiKey.startsWith("YOUR_")) {
+            if (!isPlaceholder(googleApiKey)) {
                 return googleApiKey
             }
         } catch (_: Exception) {}
@@ -76,16 +115,16 @@ object SecretManager {
     }
 
     /**
-     * Returns the Gemini API Key from BuildConfig or secrets_gemini.json
+     * Returns the Gemini API Key from BuildConfig or secrets_gemini.json.
      */
     fun getGeminiApiKey(context: Context): String? {
         try {
             val buildConfigKey = com.example.BuildConfig.GEMINI_API_KEY
-            if (buildConfigKey.isNotBlank() && !buildConfigKey.startsWith("MY_") && !buildConfigKey.startsWith("PASTE_YOUR_") && !buildConfigKey.startsWith("YOUR_")) {
+            if (!isPlaceholder(buildConfigKey)) {
                 return buildConfigKey
             }
             val googleApiKey = com.example.BuildConfig.GOOGLE_API_KEY
-            if (googleApiKey.isNotBlank() && !googleApiKey.startsWith("MY_") && !googleApiKey.startsWith("PASTE_YOUR_") && !googleApiKey.startsWith("YOUR_")) {
+            if (!isPlaceholder(googleApiKey)) {
                 return googleApiKey
             }
         } catch (_: Exception) {}
@@ -94,21 +133,21 @@ object SecretManager {
     }
 
     /**
-     * Returns the Pixabay API Key from secrets_pixabay.json
+     * Returns the Pixabay API Key from secrets_pixabay.json.
      */
     fun getPixabayApiKey(context: Context): String? {
         return getSecret(context, FILE_PIXABAY, "pixabay_api_key")
     }
 
     /**
-     * Returns the Pexels API Key from secrets_pexels.json
+     * Returns the Pexels API Key from secrets_pexels.json.
      */
     fun getPexelsApiKey(context: Context): String? {
         return getSecret(context, FILE_PEXELS, "pexels_api_key")
     }
 
     /**
-     * Returns the Firebase Config from secrets_firebase.json
+     * Returns the Firebase Config from secrets_firebase.json.
      */
     fun getFirebaseConfig(context: Context): String? {
         return getSecret(context, FILE_FIREBASE, "firebase_config")

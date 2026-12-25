@@ -220,18 +220,9 @@ fun AIProviderSettingsScreen(
                 testStage = "4/12 RECEIVE JOB ID: Received $realJobId"
                 kotlinx.coroutines.delay(200)
 
-                testStage = "5/12 SAVE JOB ID TO ROOM: Persisting job state into local database..."
-                val db = com.example.domain.db.AppDatabase.getDatabase(context)
-                val jobEntity = com.example.domain.db.VideoGenerationJobEntity(
-                    jobId = realJobId,
-                    provider = providerRegistry.videoProvider.providerName,
-                    sceneId = "test_scene_e2e",
-                    projectId = "test_proj_e2e",
-                    sessionId = "session_test",
-                    status = "SUBMITTED",
-                    progress = 0.05f
-                )
-                db.videoGenerationJobDao().insertOrUpdateJob(jobEntity)
+                testStage = "5/12 DIAGNOSTIC JOB TRACKING: Kept in memory (does not bypass GenerationJobScheduler)"
+                // Diagnostic probes intentionally avoid writing directly to Room video_generation_jobs
+                // so Step 6D scheduler idempotency, metadata persistence, and recovery stay authoritative.
 
                 testStage = "6/12 WORKMANAGER MONITOR: Monitoring background polling queue..."
                 testStage = "7/12 POLL STATUS: Polling real provider status..."

@@ -14,7 +14,8 @@ data class VideoClip(
     val id: String = UUID.randomUUID().toString(),
     val name: String,
     val path: String,
-    val details: String = ""
+    val details: String = "",
+    val isPlannedOnly: Boolean = path.isBlank()
 )
 
 data class VideoProject(
@@ -23,12 +24,14 @@ data class VideoProject(
 ) {
     fun add(clip: VideoClip) { clips.add(clip) }
     val steps: List<ProjectStep> get() = clips.map { ProjectStep(name = it.name, details = it.details) }
-    var isRendered: Boolean = true
+    var isRendered: Boolean = false
     var outputUri: String
         get() = finalPath ?: ""
-        set(value) { finalPath = value }
+        set(value) { finalPath = value.takeIf { it.isNotBlank() } }
 
     suspend fun render(): VideoProject {
+        val candidate = finalPath
+        isRendered = !candidate.isNullOrBlank() && java.io.File(candidate).let { it.exists() && it.length() > 0L }
         return this
     }
 }
@@ -250,63 +253,87 @@ class PromptParser(private val gemini: GeminiNano = GeminiNano()) {
 
 class TextToVideoTool {
     fun generate(prompt: String, aspectRatio: String): VideoClip {
-        val path = "content://visioncut/ttv_${System.currentTimeMillis()}.mp4"
-        RenderQueue.add(RenderJob(title = "AI Text-to-Video ($aspectRatio)", durationSeconds = 6f))
-        return VideoClip(name = "AI Text-to-Video", path = path, details = "Prompt: $prompt ($aspectRatio)")
+        return VideoClip(
+            name = "AI Text-to-Video (Planned)",
+            path = "",
+            details = "Prompt: $prompt ($aspectRatio) — run in Text-to-Video Studio to generate real media.",
+            isPlannedOnly = true
+        )
     }
 }
 
 class AvatarTool {
     fun create(character: String, script: String, emotion: String, needsEyeContact: Boolean = false): VideoClip {
-        val path = "content://visioncut/avatar_${System.currentTimeMillis()}.mp4"
-        RenderQueue.add(RenderJob(title = "AI Avatar Presenter ($character)", durationSeconds = 5f))
-        return VideoClip(name = "AI Avatar Presenter", path = path, details = "Character: $character, Emotion: $emotion")
+        return VideoClip(
+            name = "AI Avatar Presenter (Not Rendered)",
+            path = "",
+            details = "Character: $character, Emotion: $emotion — automated avatar rendering is not yet connected.",
+            isPlannedOnly = true
+        )
     }
 }
 
 class BgRemoverTool {
     fun remove(inputPath: String): VideoClip {
-        val path = "content://visioncut/bg_cut_${System.currentTimeMillis()}.mp4"
-        RenderQueue.add(RenderJob(title = "BG Removal Engine", durationSeconds = 4f))
-        return VideoClip(name = "BG Removal", path = path, details = "Matting source: $inputPath")
+        return VideoClip(
+            name = "BG Removal (Planned)",
+            path = "",
+            details = "Matting source: $inputPath — run in Background Remover tool.",
+            isPlannedOnly = true
+        )
     }
 
     fun replace(cutClip: VideoClip, background: String): VideoClip {
-        val path = "content://visioncut/bg_replaced_${System.currentTimeMillis()}.mp4"
-        RenderQueue.add(RenderJob(title = "BG Replace -> $background", durationSeconds = 4f))
-        return VideoClip(name = "BG Replacement", path = path, details = "Target BG: $background")
+        return VideoClip(
+            name = "BG Replacement (Planned)",
+            path = "",
+            details = "Target BG: $background — run in Background Remover tool.",
+            isPlannedOnly = true
+        )
     }
 }
 
 class VoiceTool {
     fun generate(text: String, language: String, voiceModel: String, pitch: Float = 1.0f, speed: Float = 1.0f): VideoClip {
-        val path = "content://visioncut/voice_${System.currentTimeMillis()}.mp3"
-        RenderQueue.add(RenderJob(title = "AI Voice Synthesis ($language)", durationSeconds = 3f))
-        return VideoClip(name = "AI Voice Synthesis", path = path, details = "Language: $language, Model: $voiceModel")
+        return VideoClip(
+            name = "AI Voice Synthesis (Planned)",
+            path = "",
+            details = "Language: $language, Model: $voiceModel — run in Voice Studio.",
+            isPlannedOnly = true
+        )
     }
 }
 
 class LipSyncTool {
     fun sync(videoPath: String, audioPath: String): VideoClip {
-        val path = "content://visioncut/lipsync_${System.currentTimeMillis()}.mp4"
-        RenderQueue.add(RenderJob(title = "AI Neural Lip-Sync", durationSeconds = 5f))
-        return VideoClip(name = "Neural Lip-Sync", path = path, details = "Synced Audio to $videoPath")
+        return VideoClip(
+            name = "Neural Lip-Sync (Not Rendered)",
+            path = "",
+            details = "Lip-sync rendering is not yet connected on device.",
+            isPlannedOnly = true
+        )
     }
 }
 
 class AutoCutTool {
     fun removeSilence(inputPath: String, threshold: Int = -35): VideoClip {
-        val path = "content://visioncut/autocut_${System.currentTimeMillis()}.mp4"
-        RenderQueue.add(RenderJob(title = "Auto Silence Removal ($threshold dB)", durationSeconds = 3f))
-        return VideoClip(name = "Auto Silence Removal", path = path, details = "Cut below threshold: $threshold dB")
+        return VideoClip(
+            name = "Auto Silence Removal (Planned)",
+            path = "",
+            details = "Target threshold: $threshold dB — open Video Editor to trim clips.",
+            isPlannedOnly = true
+        )
     }
 }
 
 class ColorGradeTool {
     fun applyLUT(inputPath: String, mood: String, intensity: Float = 0.8f): VideoClip {
-        val path = "content://visioncut/color_${System.currentTimeMillis()}.mp4"
-        RenderQueue.add(RenderJob(title = "Cinematic LUT: $mood", durationSeconds = 3f))
-        return VideoClip(name = "Cinematic Color Grade", path = path, details = "LUT: $mood (Intensity: ${(intensity * 100).toInt()}%)")
+        return VideoClip(
+            name = "Cinematic Color Grade (Planned)",
+            path = "",
+            details = "LUT: $mood (${(intensity * 100).toInt()}%) — apply filter in Video Editor.",
+            isPlannedOnly = true
+        )
     }
 
     fun applyLUT(inputPath: String, mood: String, intensity: Int): VideoClip {
@@ -316,9 +343,12 @@ class ColorGradeTool {
 
 class CaptionsTool {
     fun generate(inputPath: String, style: String, language: String): VideoClip {
-        val path = "content://visioncut/captions_${System.currentTimeMillis()}.mp4"
-        RenderQueue.add(RenderJob(title = "Auto Subtitles ($style)", durationSeconds = 4f))
-        return VideoClip(name = "Auto Captions & Subtitles", path = path, details = "Style: $style, Lang: $language")
+        return VideoClip(
+            name = "Auto Captions & Subtitles (Planned)",
+            path = "",
+            details = "Style: $style, Lang: $language — open Auto Captions in Video Editor.",
+            isPlannedOnly = true
+        )
     }
 
     fun autoGenerate(style: String): VideoClip = generate("input.mp4", style, "Auto")
@@ -326,9 +356,12 @@ class CaptionsTool {
 
 class UpscaleTool {
     fun upscale(inputPath: String, targetRes: String = "4K", fps: Int = 60): VideoClip {
-        val path = "content://visioncut/upscale_${System.currentTimeMillis()}.mp4"
-        RenderQueue.add(RenderJob(title = "Super-Res $targetRes ($fps FPS)", durationSeconds = 6f))
-        return VideoClip(name = "Super Resolution Upscale", path = path, details = "Target: $targetRes @ $fps FPS")
+        return VideoClip(
+            name = "Super Resolution Upscale (Not Rendered)",
+            path = "",
+            details = "Target: $targetRes @ $fps FPS — neural upscaling is not yet connected.",
+            isPlannedOnly = true
+        )
     }
 
     fun to4K(): VideoClip = upscale("input.mp4", "4K", 60)
@@ -486,9 +519,10 @@ class AIMasterAgent(
             }
         }
 
-        onProgress("✅ Finalizing & Merging", 100)
-        project.finalPath = currentPath
-        return@coroutineScope project.render()
+        onProgress("Plan ready (${project.steps.size} steps — no video rendered yet)", 100)
+        project.finalPath = null
+        project.isRendered = false
+        return@coroutineScope project
     }
     
     private fun buildRenderQueue(plan: PromptParser.PromptPlan, startPath: String): List<Pair<String, suspend (String) -> String>> {

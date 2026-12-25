@@ -1,10 +1,7 @@
 package com.example.ui.navigation
 
-import android.Manifest
 import android.content.Context
-import android.content.pm.PackageManager
 import android.net.Uri
-import android.os.Build
 import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -30,6 +27,9 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.RestartAlt
 import androidx.compose.material.icons.filled.SwapHoriz
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -38,6 +38,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -55,7 +56,9 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.core.content.ContextCompat
+import com.example.domain.repository.ProjectSourceType
+import com.example.domain.repository.RepositoryResult
+import com.example.domain.repository.VisionCutRepository
 import com.example.ui.components.BottomNavBar
 import com.example.ui.components.NavTab
 import com.example.ui.screens.AIDirectorStudioScreen
@@ -102,7 +105,10 @@ import com.example.ui.theme.RadiantPink
 import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
 
 enum class AppScreen {
     SPLASH,
@@ -142,11 +148,15 @@ enum class AppScreen {
 @Composable
 fun AppNavigation(
     initialVideoUri: Uri? = null,
+    initialScreen: AppScreen = AppScreen.SPLASH,
+    initialNavTab: NavTab = NavTab.HOME,
+    repository: VisionCutRepository? = null,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
-    var currentScreen by remember { mutableStateOf(AppScreen.SPLASH) }
-    var currentNavTab by remember { mutableStateOf(NavTab.HOME) }
+    val repo = remember(repository, context) { repository ?: VisionCutRepository(context) }
+    var currentScreen by remember { mutableStateOf(initialScreen) }
+    var currentNavTab by remember { mutableStateOf(initialNavTab) }
     var showPreviewMenu by remember { mutableStateOf(false) }
 
     var selectedVideoUri by remember { mutableStateOf<Uri?>(initialVideoUri) }
@@ -157,9 +167,28 @@ fun AppNavigation(
     }
     var selectedPhotoUri by remember { mutableStateOf<Uri?>(null) }
     var activeVcpProjectData by remember { mutableStateOf<com.example.domain.model.VisionCutProjectData?>(null) }
+    var selectedTtvProjectId by remember { mutableStateOf<String?>(null) }
+    var selectedRoomProjectId by remember { mutableStateOf<String?>(null) }
+    var selectedRoomProjectTitle by remember { mutableStateOf<String?>(null) }
+    var selectedBasicProjectId by remember { mutableStateOf<String?>(null) }
+    var projectOpenErrorMessage by remember { mutableStateOf<String?>(null) }
 
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
+
+    LaunchedEffect(Unit) {
+        withContext(Dispatchers.IO) {
+            runCatching {
+                com.example.engine.GenerationJobScheduler(context).reconcileInterruptedJobs()
+            }
+        }
+    }
+
+    LaunchedEffect(currentScreen) {
+        if (currentScreen == AppScreen.MAIN) {
+            repo.notifyProjectsChanged()
+        }
+    }
 
     val photoPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.GetContent()
@@ -175,6 +204,9 @@ fun AppNavigation(
             scope.launch {
                 val loadedProject = com.example.engine.ProjectFileManager.loadProjectFromUri(context, uri)
                 if (loadedProject != null) {
+                    selectedTtvProjectId = null
+                    selectedRoomProjectId = null
+                    selectedRoomProjectTitle = null
                     activeVcpProjectData = loadedProject
                     selectedVideoUri = if (loadedProject.videoUri.isNotBlank()) Uri.parse(loadedProject.videoUri) else null
                     selectedVideoFileName = loadedProject.name
@@ -195,6 +227,80 @@ fun AppNavigation(
         }
     }
 
+    fun openProjectById(projectId: String) {
+        scope.launch {
+            when (val lookup = repo.getProjectById(projectId)) {
+                is RepositoryResult.Error -> {
+                    projectOpenErrorMessage = lookup.message
+                }
+                is RepositoryResult.Success -> {
+                    val record = lookup.data
+                    if (record == null) {
+                        repo.notifyProjectsChanged()
+                        projectOpenErrorMessage = "This project could not be found. It may have been moved or deleted."
+                        return@launch
+                    }
+                    when (record.primarySource) {
+                        ProjectSourceType.VCP_FILE -> {
+                            val vcp = record.vcpProject
+                            val vcpFileExists = record.filePath.isBlank() || withContext(Dispatchers.IO) {
+                                File(record.filePath).exists()
+                            }
+                            if (vcp == null || !vcpFileExists) {
+                                repo.notifyProjectsChanged()
+                                projectOpenErrorMessage = "Project file (.vcp) for \"${record.title}\" is missing or inaccessible."
+                                return@launch
+                            }
+                            selectedTtvProjectId = null
+                            selectedRoomProjectId = null
+                            selectedRoomProjectTitle = null
+                            activeVcpProjectData = vcp
+                            selectedVideoUri = vcp.videoUri.takeIf { it.isNotBlank() }?.let { Uri.parse(it) }
+                            selectedVideoFileName = vcp.name.ifBlank { record.title }
+                            currentScreen = AppScreen.VIDEO_EDITOR
+                        }
+
+                        ProjectSourceType.TEXT_TO_VIDEO -> {
+                            when (val ttvLookup = repo.getTextToVideoProjectById(record.id)) {
+                                is RepositoryResult.Error -> {
+                                    projectOpenErrorMessage = ttvLookup.message
+                                }
+                                is RepositoryResult.Success -> {
+                                    if (ttvLookup.data == null) {
+                                        repo.notifyProjectsChanged()
+                                        projectOpenErrorMessage = "Text-to-Video project \"${record.title}\" could not be loaded."
+                                    } else {
+                                        selectedTtvProjectId = record.id
+                                        selectedRoomProjectId = null
+                                        selectedRoomProjectTitle = null
+                                        activeVcpProjectData = null
+                                        currentScreen = AppScreen.TEXT_TO_VIDEO
+                                    }
+                                }
+                            }
+                        }
+
+                        ProjectSourceType.ROOM_PROJECT -> {
+                            selectedTtvProjectId = null
+                            activeVcpProjectData = null
+                            if (VisionCutRepository.isBasicEditorRoomProject(record.roomProject)) {
+                                selectedBasicProjectId = record.id
+                                selectedRoomProjectId = null
+                                selectedRoomProjectTitle = null
+                                currentScreen = AppScreen.BASIC_EDITOR
+                            } else {
+                                selectedBasicProjectId = null
+                                selectedRoomProjectId = record.id
+                                selectedRoomProjectTitle = record.title
+                                currentScreen = AppScreen.EDITOR
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     LaunchedEffect(initialVideoUri) {
         if (initialVideoUri != null) {
             selectedVideoUri = initialVideoUri
@@ -204,12 +310,22 @@ fun AppNavigation(
     }
 
     val videoPickerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.GetContent()
+        contract = ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
         if (uri != null) {
-            selectedVideoUri = uri
-            selectedVideoFileName = getFileNameFromUri(context, uri) ?: "Selected_Video.mp4"
-            currentScreen = AppScreen.VIDEO_EDITOR
+            scope.launch {
+                val persisted = com.example.engine.MediaUriManager.persistOrCopyMediaUri(context, uri, "video")
+                selectedVideoUri = persisted.effectiveUri
+                selectedVideoFileName = getFileNameFromUri(context, persisted.effectiveUri) ?: "Selected_Video.mp4"
+                activeVcpProjectData = null
+                selectedTtvProjectId = null
+                selectedRoomProjectId = null
+                selectedRoomProjectTitle = null
+                currentScreen = AppScreen.VIDEO_EDITOR
+                persisted.warningMessage?.let { warning ->
+                    snackbarHostState.showSnackbar(warning)
+                }
+            }
         } else {
             scope.launch {
                 snackbarHostState.showSnackbar("Please select a video")
@@ -217,33 +333,8 @@ fun AppNavigation(
         }
     }
 
-    val permissionToRequest = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-        Manifest.permission.READ_MEDIA_VIDEO
-    } else {
-        Manifest.permission.READ_EXTERNAL_STORAGE
-    }
-
-    val permissionLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestPermission()
-    ) { isGranted ->
-        if (isGranted) {
-            videoPickerLauncher.launch("video/*")
-        } else {
-            scope.launch {
-                snackbarHostState.showSnackbar("Storage access permission needed to pick videos")
-            }
-            // Fallback launch for standard system picker
-            videoPickerLauncher.launch("video/*")
-        }
-    }
-
     fun openVideoPicker() {
-        val hasPermission = ContextCompat.checkSelfPermission(context, permissionToRequest) == PackageManager.PERMISSION_GRANTED
-        if (hasPermission || Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            videoPickerLauncher.launch("video/*")
-        } else {
-            permissionLauncher.launch(permissionToRequest)
-        }
+        videoPickerLauncher.launch(arrayOf("video/*"))
     }
 
     Box(
@@ -330,15 +421,19 @@ fun AppNavigation(
                                         HomeScreen(
                                             onNewProjectClick = {
                                                 activeVcpProjectData = null
+                                                selectedTtvProjectId = null
+                                                selectedRoomProjectId = null
+                                                selectedRoomProjectTitle = null
                                                 currentScreen = AppScreen.EDITOR
                                             },
                                             onOpenProjectFile = { openVcpProjectPicker() },
-                                            onLoadVcpProject = { proj ->
-                                                activeVcpProjectData = proj
-                                                selectedVideoUri = if (proj.videoUri.isNotBlank()) Uri.parse(proj.videoUri) else null
-                                                selectedVideoFileName = proj.name
-                                                currentScreen = AppScreen.VIDEO_EDITOR
+                                            onOpenUnifiedProject = { record ->
+                                                openProjectById(record.id)
                                             },
+                                            onLoadVcpProject = { proj ->
+                                                openProjectById(proj.id)
+                                            },
+                                            repository = repo,
                                             onNavigateToTemplates = { currentNavTab = NavTab.TEMPLATES },
                                             onNavigateToAiTools = { currentNavTab = NavTab.AI_TOOLS },
                                             onNavigateToProjects = { currentNavTab = NavTab.PROJECTS },
@@ -402,6 +497,7 @@ fun AppNavigation(
                                                 currentScreen = AppScreen.EFFECTS_STUDIO
                                             },
                                             onNavigateToTextToVideo = {
+                                                selectedTtvProjectId = null
                                                 currentScreen = AppScreen.TEXT_TO_VIDEO
                                             },
                                             onNavigateToAIDirector = {
@@ -411,6 +507,7 @@ fun AppNavigation(
                                                 currentScreen = AppScreen.CHARACTER_BIBLE
                                             },
                                             onNavigateToBasicEditor = {
+                                                selectedBasicProjectId = null
                                                 if (selectedVideoUri == null) {
                                                     selectedVideoUri = com.example.engine.SampleVideoProvider.getOrCreateDemoVideoUri(context)
                                                     selectedVideoFileName = "VisionCut_Demo_Sample.mp4"
@@ -447,6 +544,7 @@ fun AppNavigation(
                                                 }
                                             },
                                             onOpenTextToVideo = {
+                                                selectedTtvProjectId = null
                                                 currentScreen = AppScreen.TEXT_TO_VIDEO
                                             },
                                             onOpenAIDirector = {
@@ -460,19 +558,14 @@ fun AppNavigation(
 
                                     NavTab.PROJECTS -> {
                                         ProjectsScreen(
-                                            onOpenProject = { project ->
-                                                currentScreen = AppScreen.EDITOR
-                                                scope.launch {
-                                                    snackbarHostState.showSnackbar("Opened Timeline: ${project.title}")
-                                                }
+                                            onOpenUnifiedProject = { record ->
+                                                openProjectById(record.id)
                                             },
                                             onLoadVcpProject = { proj ->
-                                                activeVcpProjectData = proj
-                                                selectedVideoUri = if (proj.videoUri.isNotBlank()) Uri.parse(proj.videoUri) else null
-                                                selectedVideoFileName = proj.name
-                                                currentScreen = AppScreen.VIDEO_EDITOR
+                                                openProjectById(proj.id)
                                             },
-                                            onOpenProjectFile = { openVcpProjectPicker() }
+                                            onOpenProjectFile = { openVcpProjectPicker() },
+                                            repository = repo
                                         )
                                     }
 
@@ -496,7 +589,13 @@ fun AppNavigation(
 
                 AppScreen.EDITOR -> {
                     TimelineEditorScreen(
-                        onNavigateBack = { currentScreen = AppScreen.MAIN }
+                        onNavigateBack = {
+                            selectedRoomProjectId = null
+                            selectedRoomProjectTitle = null
+                            currentScreen = AppScreen.MAIN
+                        },
+                        initialProjectId = selectedRoomProjectId,
+                        initialProjectTitle = selectedRoomProjectTitle
                     )
                 }
 
@@ -517,6 +616,14 @@ fun AppNavigation(
                             scope.launch {
                                 snackbarHostState.showSnackbar("Loaded $selectedVideoFileName into Timeline Editor")
                             }
+                        },
+                        onProjectMediaRelinked = { newUri, newName, updatedProject ->
+                            selectedVideoUri = newUri
+                            selectedVideoFileName = newName
+                            if (updatedProject != null) {
+                                activeVcpProjectData = updatedProject
+                            }
+                            repo.notifyProjectsChanged()
                         }
                     )
                 }
@@ -676,8 +783,12 @@ fun AppNavigation(
 
                 AppScreen.TEXT_TO_VIDEO -> {
                     TextToVideoScreen(
-                        onBack = { currentScreen = AppScreen.MAIN },
+                        onBack = {
+                            selectedTtvProjectId = null
+                            currentScreen = AppScreen.MAIN
+                        },
                         onOpenTimeline = { projectData ->
+                            selectedTtvProjectId = null
                             activeVcpProjectData = projectData
                             selectedVideoUri = if (projectData.videoUri.isNotBlank()) Uri.parse(projectData.videoUri) else null
                             selectedVideoFileName = projectData.name
@@ -687,6 +798,7 @@ fun AppNavigation(
                             }
                         },
                         onExportVideo = { projectData ->
+                            selectedTtvProjectId = null
                             activeVcpProjectData = projectData
                             selectedVideoUri = if (projectData.videoUri.isNotBlank()) Uri.parse(projectData.videoUri) else null
                             selectedVideoFileName = projectData.name
@@ -696,7 +808,8 @@ fun AppNavigation(
                             }
                         },
                         onOpenProviderSettings = { currentScreen = AppScreen.AI_PROVIDER_SETTINGS },
-                        onOpenGenerationQueue = { currentScreen = AppScreen.GENERATION_QUEUE }
+                        onOpenGenerationQueue = { currentScreen = AppScreen.GENERATION_QUEUE },
+                        initialProjectId = selectedTtvProjectId
                     )
                 }
 
@@ -756,15 +869,20 @@ fun AppNavigation(
                 AppScreen.FINAL_CUT_STUDIO -> {
                     FinalCutStudioScreen(
                         projectId = "proj_director_8_master",
+                        videoUri = selectedVideoUri,
                         onNavigateBack = { currentScreen = AppScreen.PRODUCTION_BOARD },
                         onOpenComparison = { currentScreen = AppScreen.FINAL_CUT_COMPARISON },
                         onOpenProductionReport = { currentScreen = AppScreen.FINAL_PRODUCTION_REPORT },
                         onProceedToExport = {
-                            selectedVideoUri = com.example.engine.SampleVideoProvider.getOrCreateDemoVideoUri(context)
-                            selectedVideoFileName = "Final_Master_8.0.mp4"
-                            currentScreen = AppScreen.VIDEO_EDITOR
-                            scope.launch {
-                                snackbarHostState.showSnackbar("Loaded Final Cut Master in Export Pipeline")
+                            if (selectedVideoUri == null) {
+                                scope.launch {
+                                    snackbarHostState.showSnackbar("No source video is loaded. Select a valid video before exporting.")
+                                }
+                            } else {
+                                currentScreen = AppScreen.VIDEO_EDITOR
+                                scope.launch {
+                                    snackbarHostState.showSnackbar("Opened selected video in Editor")
+                                }
                             }
                         }
                     )
@@ -787,11 +905,15 @@ fun AppNavigation(
                         projectId = "proj_director_8_master",
                         onNavigateBack = { currentScreen = AppScreen.FINAL_CUT_STUDIO },
                         onProceedToExport = {
-                            selectedVideoUri = com.example.engine.SampleVideoProvider.getOrCreateDemoVideoUri(context)
-                            selectedVideoFileName = "Final_Master_8.0.mp4"
-                            currentScreen = AppScreen.VIDEO_EDITOR
-                            scope.launch {
-                                snackbarHostState.showSnackbar("Directing to Export Pipeline with Master Media")
+                            if (selectedVideoUri == null) {
+                                scope.launch {
+                                    snackbarHostState.showSnackbar("No source video is loaded. Select a valid video before exporting.")
+                                }
+                            } else {
+                                currentScreen = AppScreen.VIDEO_EDITOR
+                                scope.launch {
+                                    snackbarHostState.showSnackbar("Opened selected video in Editor")
+                                }
                             }
                         }
                     )
@@ -821,10 +943,62 @@ fun AppNavigation(
                     BasicEditScreen(
                         videoUri = selectedVideoUri,
                         videoFileName = selectedVideoFileName,
-                        onNavigateBack = { currentScreen = AppScreen.MAIN }
+                        initialProjectId = selectedBasicProjectId,
+                        repository = repo,
+                        onNavigateBack = {
+                            selectedBasicProjectId = null
+                            currentScreen = AppScreen.MAIN
+                        }
                     )
                 }
             }
+        }
+
+        val currentOpenError = projectOpenErrorMessage
+        if (currentOpenError != null) {
+            AlertDialog(
+                onDismissRequest = { projectOpenErrorMessage = null },
+                containerColor = CharcoalSurface,
+                title = {
+                    Text(
+                        text = "Project Unavailable",
+                        color = TextPrimary,
+                        fontWeight = FontWeight.Bold
+                    )
+                },
+                text = {
+                    Text(
+                        text = currentOpenError,
+                        color = TextSecondary,
+                        fontSize = 13.sp,
+                        modifier = Modifier.testTag("project_open_error_message")
+                    )
+                },
+                confirmButton = {
+                    Button(
+                        onClick = {
+                            projectOpenErrorMessage = null
+                            repo.notifyProjectsChanged()
+                            openVcpProjectPicker()
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = ElectricBlue),
+                        modifier = Modifier.testTag("project_error_open_vcp_btn")
+                    ) {
+                        Text("Open .vcp File", color = TextPrimary)
+                    }
+                },
+                dismissButton = {
+                    TextButton(
+                        onClick = {
+                            projectOpenErrorMessage = null
+                            repo.notifyProjectsChanged()
+                        },
+                        modifier = Modifier.testTag("project_error_dismiss_btn")
+                    ) {
+                        Text("Dismiss", color = TextSecondary)
+                    }
+                }
+            )
         }
     }
 }

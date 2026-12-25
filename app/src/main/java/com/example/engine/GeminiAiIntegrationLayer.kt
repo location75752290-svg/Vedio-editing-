@@ -1,6 +1,7 @@
 package com.example.engine
 
 import com.example.BuildConfig
+import com.example.domain.SecretManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
@@ -61,31 +62,33 @@ class GeminiAiIntegrationLayer {
         }
 
         val request = Request.Builder()
-            .url("$baseUrl/gemini-3.5-flash:generateContent?key=$apiKey")
+            .url("$baseUrl/gemini-3.5-flash:generateContent")
+            .header("x-goog-api-key", apiKey)
             .post(requestJson.toString().toRequestBody("application/json".toMediaType()))
             .build()
 
         try {
-            val response = client.newCall(request).execute()
-            val body = response.body?.string() ?: ""
-            if (response.isSuccessful && body.isNotBlank()) {
-                val jsonRes = JSONObject(body)
-                val candidates = jsonRes.optJSONArray("candidates")
-                val firstCandidate = candidates?.optJSONObject(0)
-                val content = firstCandidate?.optJSONObject("content")
-                val parts = content?.optJSONArray("parts")
-                val resultText = parts?.optJSONObject(0)?.optString("text")
+            client.newCall(request).execute().use { response ->
+                val body = response.body?.string() ?: ""
+                if (response.isSuccessful && body.isNotBlank()) {
+                    val jsonRes = JSONObject(body)
+                    val candidates = jsonRes.optJSONArray("candidates")
+                    val firstCandidate = candidates?.optJSONObject(0)
+                    val content = firstCandidate?.optJSONObject("content")
+                    val parts = content?.optJSONArray("parts")
+                    val resultText = parts?.optJSONObject(0)?.optString("text")
 
-                if (!resultText.isNullOrBlank()) {
-                    Result.success(resultText)
+                    if (!resultText.isNullOrBlank()) {
+                        Result.success(resultText)
+                    } else {
+                        Result.failure(Exception("Empty response from Gemini AI"))
+                    }
                 } else {
-                    Result.failure(Exception("Empty response from Gemini AI"))
+                    Result.failure(Exception("API Error: HTTP ${response.code}"))
                 }
-            } else {
-                Result.failure(Exception("API Error: ${response.code} $body"))
             }
         } catch (e: Exception) {
-            Result.failure(e)
+            Result.failure(Exception(SecretManager.redactSensitive(e.message, apiKey).ifBlank { "Request failed" }))
         }
     }
 
@@ -117,27 +120,29 @@ class GeminiAiIntegrationLayer {
         }
 
         val request = Request.Builder()
-            .url("$baseUrl/gemini-3.5-flash:generateContent?key=$apiKey")
+            .url("$baseUrl/gemini-3.5-flash:generateContent")
+            .header("x-goog-api-key", apiKey)
             .post(requestJson.toString().toRequestBody("application/json".toMediaType()))
             .build()
 
         try {
-            val response = client.newCall(request).execute()
-            val body = response.body?.string() ?: ""
-            if (response.isSuccessful && body.isNotBlank()) {
-                val jsonRes = JSONObject(body)
-                val candidates = jsonRes.optJSONArray("candidates")
-                val firstCandidate = candidates?.optJSONObject(0)
-                val content = firstCandidate?.optJSONObject("content")
-                val parts = content?.optJSONArray("parts")
-                val text = parts?.optJSONObject(0)?.optString("text")
-                val lines = text?.lines()?.filter { it.isNotBlank() } ?: emptyList()
-                Result.success(lines)
-            } else {
-                Result.failure(Exception("API Error: ${response.code}"))
+            client.newCall(request).execute().use { response ->
+                val body = response.body?.string() ?: ""
+                if (response.isSuccessful && body.isNotBlank()) {
+                    val jsonRes = JSONObject(body)
+                    val candidates = jsonRes.optJSONArray("candidates")
+                    val firstCandidate = candidates?.optJSONObject(0)
+                    val content = firstCandidate?.optJSONObject("content")
+                    val parts = content?.optJSONArray("parts")
+                    val text = parts?.optJSONObject(0)?.optString("text")
+                    val lines = text?.lines()?.filter { it.isNotBlank() } ?: emptyList()
+                    Result.success(lines)
+                } else {
+                    Result.failure(Exception("API Error: HTTP ${response.code}"))
+                }
             }
         } catch (e: Exception) {
-            Result.failure(e)
+            Result.failure(Exception(SecretManager.redactSensitive(e.message, apiKey).ifBlank { "Request failed" }))
         }
     }
 
@@ -163,26 +168,28 @@ class GeminiAiIntegrationLayer {
         }
 
         val request = Request.Builder()
-            .url("$baseUrl/gemini-3.5-flash:generateContent?key=$apiKey")
+            .url("$baseUrl/gemini-3.5-flash:generateContent")
+            .header("x-goog-api-key", apiKey)
             .post(requestJson.toString().toRequestBody("application/json".toMediaType()))
             .build()
 
         try {
-            val response = client.newCall(request).execute()
-            val body = response.body?.string() ?: ""
-            if (response.isSuccessful && body.isNotBlank()) {
-                val jsonRes = JSONObject(body)
-                val candidates = jsonRes.optJSONArray("candidates")
-                val firstCandidate = candidates?.optJSONObject(0)
-                val content = firstCandidate?.optJSONObject("content")
-                val parts = content?.optJSONArray("parts")
-                val resultText = parts?.optJSONObject(0)?.optString("text") ?: ""
-                Result.success(resultText)
-            } else {
-                Result.failure(Exception("API Error: ${response.code}"))
+            client.newCall(request).execute().use { response ->
+                val body = response.body?.string() ?: ""
+                if (response.isSuccessful && body.isNotBlank()) {
+                    val jsonRes = JSONObject(body)
+                    val candidates = jsonRes.optJSONArray("candidates")
+                    val firstCandidate = candidates?.optJSONObject(0)
+                    val content = firstCandidate?.optJSONObject("content")
+                    val parts = content?.optJSONArray("parts")
+                    val resultText = parts?.optJSONObject(0)?.optString("text") ?: ""
+                    Result.success(resultText)
+                } else {
+                    Result.failure(Exception("API Error: HTTP ${response.code}"))
+                }
             }
         } catch (e: Exception) {
-            Result.failure(e)
+            Result.failure(Exception(SecretManager.redactSensitive(e.message, apiKey).ifBlank { "Request failed" }))
         }
     }
 }

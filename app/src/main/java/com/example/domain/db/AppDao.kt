@@ -11,14 +11,35 @@ interface ProjectDao {
     @Query("SELECT * FROM projects ORDER BY lastModifiedMs DESC")
     fun getAllProjects(): Flow<List<ProjectEntity>>
 
-    @Query("SELECT * FROM projects WHERE isAutoSavedDraft = 1 LIMIT 1")
+    @Query("SELECT * FROM projects ORDER BY lastModifiedMs DESC")
+    suspend fun getAllProjectsOnce(): List<ProjectEntity>
+
+    @Query("SELECT * FROM projects WHERE id = :id LIMIT 1")
+    suspend fun getProjectById(id: String): ProjectEntity?
+
+    @Query("SELECT * FROM projects WHERE isAutoSavedDraft = 1 ORDER BY lastModifiedMs DESC LIMIT 1")
     suspend fun getAutoSavedDraft(): ProjectEntity?
+
+    @Query("SELECT * FROM projects WHERE isAutoSavedDraft = 1 ORDER BY lastModifiedMs DESC")
+    suspend fun getAllAutoSavedDrafts(): List<ProjectEntity>
+
+    @Query("SELECT * FROM projects WHERE isAutoSavedDraft = 1 ORDER BY lastModifiedMs DESC")
+    fun observeAllAutoSavedDrafts(): Flow<List<ProjectEntity>>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertProject(project: ProjectEntity)
 
+    @Query("UPDATE projects SET title = :title, lastModifiedMs = :lastModifiedMs WHERE id = :id")
+    suspend fun renameProject(id: String, title: String, lastModifiedMs: Long = System.currentTimeMillis())
+
     @Query("DELETE FROM projects WHERE id = :id")
     suspend fun deleteProjectById(id: String)
+
+    @Query("DELETE FROM projects WHERE id = :id AND isAutoSavedDraft = 1")
+    suspend fun deleteAutoSavedDraftById(id: String)
+
+    @Query("DELETE FROM projects WHERE id IN (:ids)")
+    suspend fun deleteProjectsByIds(ids: List<String>)
 }
 
 @Dao
@@ -50,11 +71,25 @@ interface TextToVideoDao {
     @Query("SELECT * FROM text_to_video_projects ORDER BY lastModifiedMs DESC")
     fun getAllProjects(): Flow<List<TextToVideoProjectEntity>>
 
+    @Query("SELECT * FROM text_to_video_projects ORDER BY lastModifiedMs DESC")
+    suspend fun getAllProjectsOnce(): List<TextToVideoProjectEntity>
+
     @Query("SELECT * FROM text_to_video_projects WHERE id = :id LIMIT 1")
     suspend fun getProjectById(id: String): TextToVideoProjectEntity?
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertProject(project: TextToVideoProjectEntity)
+
+    @Query("UPDATE text_to_video_projects SET title = :title, lastModifiedMs = :lastModifiedMs WHERE id = :id")
+    suspend fun renameProject(id: String, title: String, lastModifiedMs: Long = System.currentTimeMillis())
+
+    @Query("UPDATE text_to_video_projects SET title = :title, projectJson = :projectJson, lastModifiedMs = :lastModifiedMs WHERE id = :id")
+    suspend fun updateProjectTitleAndJson(
+        id: String,
+        title: String,
+        projectJson: String,
+        lastModifiedMs: Long = System.currentTimeMillis()
+    )
 
     @Query("DELETE FROM text_to_video_projects WHERE id = :id")
     suspend fun deleteProjectById(id: String)
@@ -65,8 +100,14 @@ interface VideoGenerationJobDao {
     @Query("SELECT * FROM video_generation_jobs ORDER BY submittedAt DESC")
     fun getAllJobs(): Flow<List<VideoGenerationJobEntity>>
 
+    @Query("SELECT * FROM video_generation_jobs ORDER BY submittedAt DESC")
+    suspend fun getAllJobsOnce(): List<VideoGenerationJobEntity>
+
     @Query("SELECT * FROM video_generation_jobs WHERE projectId = :projectId ORDER BY submittedAt ASC")
     fun getJobsForProject(projectId: String): Flow<List<VideoGenerationJobEntity>>
+
+    @Query("SELECT * FROM video_generation_jobs WHERE projectId = :projectId ORDER BY submittedAt ASC")
+    suspend fun getJobsForProjectOnce(projectId: String): List<VideoGenerationJobEntity>
 
     @Query("SELECT * FROM video_generation_jobs WHERE jobId = :jobId LIMIT 1")
     suspend fun getJobById(jobId: String): VideoGenerationJobEntity?
@@ -74,14 +115,44 @@ interface VideoGenerationJobDao {
     @Query("SELECT * FROM video_generation_jobs WHERE sceneId = :sceneId ORDER BY submittedAt DESC LIMIT 1")
     suspend fun getJobBySceneId(sceneId: String): VideoGenerationJobEntity?
 
+    @Query("SELECT * FROM video_generation_jobs WHERE projectId = :projectId AND sceneId = :sceneId AND status IN ('QUEUED', 'SUBMITTED', 'PROCESSING', 'DOWNLOADING', 'VALIDATING') ORDER BY submittedAt DESC LIMIT 1")
+    suspend fun getActiveJobForProjectScene(projectId: String, sceneId: String): VideoGenerationJobEntity?
+
     @Query("SELECT * FROM video_generation_jobs WHERE status IN ('QUEUED', 'SUBMITTED', 'PROCESSING', 'DOWNLOADING', 'VALIDATING')")
     suspend fun getActiveJobs(): List<VideoGenerationJobEntity>
+
+    @Query("SELECT * FROM video_generation_jobs WHERE status IN (:statuses) ORDER BY submittedAt ASC")
+    suspend fun getJobsByStatusesOnce(statuses: List<String>): List<VideoGenerationJobEntity>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertOrUpdateJob(job: VideoGenerationJobEntity)
 
     @Query("UPDATE video_generation_jobs SET status = :status, progress = :progress WHERE jobId = :jobId")
     suspend fun updateJobProgress(jobId: String, status: String, progress: Float)
+
+    @Query("UPDATE video_generation_jobs SET status = :status, progress = :progress, remoteResultUrl = :remoteResultUrl WHERE jobId = :jobId")
+    suspend fun updateJobRemoteHandle(jobId: String, status: String, progress: Float, remoteResultUrl: String?)
+
+    @Query("UPDATE video_generation_jobs SET status = :status, progress = :progress, errorCode = :errorCode, errorMessage = :errorMessage, retryCount = :retryCount WHERE jobId = :jobId")
+    suspend fun updateJobStatusAndError(
+        jobId: String,
+        status: String,
+        progress: Float,
+        errorCode: String?,
+        errorMessage: String?,
+        retryCount: Int
+    )
+
+    @Query("UPDATE video_generation_jobs SET status = :status, progress = :progress, remoteResultUrl = :remoteResultUrl, errorCode = :errorCode, errorMessage = :errorMessage, retryCount = :retryCount WHERE jobId = :jobId")
+    suspend fun updateJobState(
+        jobId: String,
+        status: String,
+        progress: Float,
+        remoteResultUrl: String?,
+        errorCode: String?,
+        errorMessage: String?,
+        retryCount: Int
+    )
 
     @Query("DELETE FROM video_generation_jobs WHERE jobId = :jobId")
     suspend fun deleteJobById(jobId: String)
@@ -92,8 +163,14 @@ interface VideoGenerationJobDao {
 
 @Dao
 interface ProjectSnapshotDao {
-    @Query("SELECT * FROM project_snapshots WHERE projectId = :projectId ORDER BY timestampMs DESC")
+    @Query("SELECT * FROM project_snapshots WHERE projectId = :projectId ORDER BY timestampMs DESC, rowid DESC")
     fun getSnapshotsForProject(projectId: String): Flow<List<ProjectSnapshotEntity>>
+
+    @Query("SELECT * FROM project_snapshots WHERE projectId = :projectId ORDER BY timestampMs DESC, rowid DESC")
+    suspend fun getSnapshotsForProjectOnce(projectId: String): List<ProjectSnapshotEntity>
+
+    @Query("SELECT * FROM project_snapshots WHERE id = :id LIMIT 1")
+    suspend fun getSnapshotById(id: String): ProjectSnapshotEntity?
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertSnapshot(snapshot: ProjectSnapshotEntity)
@@ -101,8 +178,14 @@ interface ProjectSnapshotDao {
     @Query("DELETE FROM project_snapshots WHERE id = :id")
     suspend fun deleteSnapshotById(id: String)
 
+    @Query("DELETE FROM project_snapshots WHERE id IN (:ids)")
+    suspend fun deleteSnapshotsByIds(ids: List<String>)
+
     @Query("UPDATE project_snapshots SET title = :newTitle WHERE id = :id")
     suspend fun renameSnapshot(id: String, newTitle: String)
+
+    @Query("DELETE FROM project_snapshots WHERE projectId = :projectId")
+    suspend fun deleteSnapshotsForProject(projectId: String)
 }
 
 @Dao
@@ -127,6 +210,9 @@ interface DirectorProjectDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertDirectorProject(project: DirectorProjectEntity)
+
+    @Query("UPDATE director_projects SET title = :title, lastModifiedMs = :lastModifiedMs WHERE id = :id")
+    suspend fun renameDirectorProject(id: String, title: String, lastModifiedMs: Long = System.currentTimeMillis())
 
     @Query("DELETE FROM director_projects WHERE id = :id")
     suspend fun deleteDirectorProject(id: String)
@@ -175,6 +261,9 @@ interface ProductionTakeDao {
 
     @Query("DELETE FROM production_takes WHERE shotId = :shotId")
     suspend fun deleteTakesForShot(shotId: String)
+
+    @Query("DELETE FROM production_takes WHERE shotId IN (SELECT shotId FROM production_shots WHERE projectId = :projectId)")
+    suspend fun deleteTakesForProject(projectId: String)
 }
 
 @Dao
@@ -187,6 +276,9 @@ interface EnvironmentProfileDao {
 
     @Query("DELETE FROM environment_profiles WHERE sceneId = :sceneId")
     suspend fun deleteProfileForScene(sceneId: String)
+
+    @Query("DELETE FROM environment_profiles WHERE sceneId IN (SELECT DISTINCT sceneId FROM production_shots WHERE projectId = :projectId)")
+    suspend fun deleteProfilesForProject(projectId: String)
 }
 
 @Dao
@@ -199,6 +291,9 @@ interface DirectorNoteDao {
 
     @Query("DELETE FROM director_notes WHERE id = :id")
     suspend fun deleteNoteById(id: String)
+
+    @Query("DELETE FROM director_notes WHERE targetType = :targetType AND targetId = :targetId")
+    suspend fun deleteNotesForTarget(targetType: String, targetId: String)
 }
 
 @Dao
@@ -232,6 +327,9 @@ interface FinalCutVariantDao {
 
     @Query("DELETE FROM final_cut_variants WHERE id = :id")
     suspend fun deleteVariantById(id: String)
+
+    @Query("DELETE FROM final_cut_variants WHERE projectId = :projectId")
+    suspend fun deleteVariantsForProject(projectId: String)
 }
 
 @Dao
@@ -262,6 +360,9 @@ interface FinalProductionReportDao {
 
     @Query("DELETE FROM final_production_reports WHERE id = :id")
     suspend fun deleteReportById(id: String)
+
+    @Query("DELETE FROM final_production_reports WHERE projectId = :projectId")
+    suspend fun deleteReportsForProject(projectId: String)
 }
 
 

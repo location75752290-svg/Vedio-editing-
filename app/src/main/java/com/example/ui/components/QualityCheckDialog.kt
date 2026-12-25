@@ -36,7 +36,8 @@ fun QualityCheckDialog(
     onDismiss: () -> Unit,
     onProceedToExport: () -> Unit
 ) {
-    val qualityChecker = remember { VideoQualityChecker() }
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val qualityChecker = remember(context) { VideoQualityChecker(context) }
     val report = remember(project) { qualityChecker.performFullQualityAudit(project) }
     var userConfirmedWarnings by remember { mutableStateOf(false) }
 
@@ -105,10 +106,10 @@ fun QualityCheckDialog(
                     Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                         PreflightCheckRow("All scenes valid", report.items.none { it.category == "Media Validity" && it.status == QualityStatus.ERROR })
                         PreflightCheckRow("Timeline valid", report.items.none { it.category == "Scene Gaps" && it.status == QualityStatus.ERROR })
-                        PreflightCheckRow("Audio mastered (-14 LUFS)", report.items.none { it.category == "Audio Clipping" && it.status == QualityStatus.ERROR })
-                        PreflightCheckRow("Captions timed & safe", report.items.none { it.category == "Caption Timing" && it.status == QualityStatus.ERROR })
+                        PreflightCheckRow("Audio loudness: Not verified", report.items.none { it.category == "Audio Clipping" && it.status != QualityStatus.PASS })
+                        PreflightCheckRow("Captions timed: Heuristic only", report.items.none { it.category == "Caption Timing" && it.status != QualityStatus.PASS })
                         PreflightCheckRow("No missing assets", report.items.none { it.category == "Missing Assets" && it.status == QualityStatus.ERROR })
-                        PreflightCheckRow("Aspect ratio & Resolution valid", true)
+                        PreflightCheckRow("Aspect & Resolution: Verified on export", false)
                     }
                 }
 

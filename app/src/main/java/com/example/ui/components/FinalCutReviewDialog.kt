@@ -158,15 +158,19 @@ fun FinalCutReviewDialog(
                             onProceedToExport()
                             onDismiss()
                         },
+                        enabled = report.errorCount == 0,
                         colors = ButtonDefaults.buttonColors(
                             containerColor = if (report.isReadyForExport) NeonCyan else AmberGold,
-                            contentColor = Color.Black
+                            contentColor = Color.Black,
+                            disabledContainerColor = Color.White.copy(alpha = 0.1f),
+                            disabledContentColor = Color.White.copy(alpha = 0.35f)
                         ),
                         shape = RoundedCornerShape(8.dp),
                         modifier = Modifier.weight(1.3f)
                     ) {
                         Text(
-                            if (report.isReadyForExport) "Proceed to Export" else "Export Anyway",
+                            if (report.errorCount > 0) "Blocked (${report.errorCount} Errors)"
+                            else "Validate & Export",
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold
                         )

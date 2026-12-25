@@ -2,6 +2,8 @@ package com.example.ui.screens
 
 import com.example.data.UrduQuote
 import com.example.data.UrduQuotesRepository
+import com.example.engine.MediaUriManager
+import com.example.engine.MediaUriStatus
 
 import android.content.ContentValues
 import android.content.Context
@@ -15,7 +17,9 @@ import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import android.provider.OpenableColumns
+import android.view.LayoutInflater
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
@@ -48,6 +52,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -116,8 +121,12 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -134,6 +143,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -155,6 +165,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.media3.common.Effect
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
@@ -186,12 +197,27 @@ import androidx.media3.transformer.ProgressHolder
 import androidx.media3.transformer.Transformer
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
+import com.example.R
 import com.example.engine.AutoCaptionEngine
 import com.example.engine.CaptionAnimation
 import com.example.engine.CaptionFont
 import com.example.engine.CaptionItem
 import com.example.engine.CaptionStyleConfig
+import com.example.engine.CachedOverlayBitmapProvider
+import com.example.engine.EmptyOverlayBitmapHolder
+import com.example.engine.ExportRenderCallback
+import com.example.engine.ExportRenderSession
+import com.example.engine.VideoAssetValidator
+import com.example.engine.VideoEditorExportCoordinator
+import com.example.engine.VideoEditorExportOutcome
 import com.example.engine.WordTimestamp
+import com.example.engine.buildExportAudioProcessors
+import com.example.engine.computeExportOverlayDimensions
+import com.example.engine.createSaturationAdjustment
+import com.example.engine.hasLegacyGalleryWritePermission
+import com.example.engine.requiredGalleryWritePermission
+import com.example.engine.sanitizeExportFileToken
+import com.example.engine.saveVideoToMediaStore
 import com.example.ui.components.AutoCaptionEditorPanel
 import com.example.ui.components.CapCutClipSubToolbar
 import com.example.ui.components.CapCutMainBottomToolbar
@@ -211,13 +237,22 @@ import com.example.ui.theme.RadiantPink
 import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
+import com.example.domain.model.AutosaveEditorType
+import com.example.domain.model.RecoverableVideoEditorDraft
+import com.example.domain.model.VideoEditorAutosaveState
+import com.example.domain.repository.RepositoryResult
+import com.example.domain.repository.VisionCutRepository
+import com.google.gson.Gson
+import com.google.gson.reflect.TypeToken
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.Locale
+import java.util.UUID
 import kotlin.math.roundToInt
 
 data class VideoToolItem(
@@ -354,28 +389,32 @@ private fun renderAnimatedOverlayBitmap(
     width: Int = 1080,
     height: Int = 1920
 ): Bitmap {
-    val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+    val safeWidth = width.coerceAtLeast(2)
+    val safeHeight = height.coerceAtLeast(2)
+    val bitmap = Bitmap.createBitmap(safeWidth, safeHeight, Bitmap.Config.ARGB_8888)
     val canvas = android.graphics.Canvas(bitmap)
+    val shortEdge = minOf(safeWidth, safeHeight)
+    val textScale = (shortEdge / 1080f).coerceIn(0.35f, 2f)
     val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         this.color = color.toArgb()
         textSize = when (fontSize) {
             "Small" -> 48f
             "Large" -> 96f
             else -> 68f
-        }
+        } * textScale
         textAlign = Paint.Align.CENTER
         typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-        setShadowLayer(12f, 0f, 4f, android.graphics.Color.BLACK)
+        setShadowLayer(12f * textScale, 0f, 4f * textScale, android.graphics.Color.BLACK)
     }
 
-    val baseX = width / 2f
+    val baseX = safeWidth / 2f
     val baseY = when (position) {
-        "Top" -> height * 0.18f
-        "Bottom" -> height * 0.82f
-        else -> height * 0.50f
+        "Top" -> safeHeight * 0.18f
+        "Bottom" -> safeHeight * 0.82f
+        else -> safeHeight * 0.50f
     }
 
-    val scaleFactor = width / 360f
+    val scaleFactor = (shortEdge / 360f).coerceIn(0.5f, 6f)
     val finalX = baseX + (keyframe.x * scaleFactor)
     val finalY = baseY + (keyframe.y * scaleFactor)
 
@@ -445,12 +484,14 @@ private fun createVideoEffectsList(
     adjSaturation: Float = 0f,
     adjWarmth: Float = 0f,
     selectedCapCutFx: String = "None",
-    sketches: List<com.example.engine.VideoSketchItem> = emptyList()
+    sketches: List<com.example.engine.VideoSketchItem> = emptyList(),
+    sourceWidth: Int = 0,
+    sourceHeight: Int = 0
 ): List<Effect> {
     val effects = mutableListOf<Effect>()
 
-    // Pro Color Adjustments (Brightness, Contrast, Saturation, Warmth)
-    if (adjBrightness != 0f || adjContrast != 0f || adjSaturation != 0f || adjWarmth != 0f) {
+    // Pro Color Adjustments (Brightness, Contrast, Saturation via HslAdjustment, Warmth)
+    if (adjBrightness != 0f || adjContrast != 0f || adjWarmth != 0f) {
         val rScale = (1.0f + (adjWarmth / 100f) + (adjBrightness / 100f)).coerceIn(0.1f, 3.0f)
         val gScale = (1.0f + (adjBrightness / 100f)).coerceIn(0.1f, 3.0f)
         val bScale = (1.0f - (adjWarmth / 100f) + (adjBrightness / 100f)).coerceIn(0.1f, 3.0f)
@@ -465,6 +506,7 @@ private fun createVideoEffectsList(
             effects.add(Contrast((adjContrast / 100f).coerceIn(-0.8f, 0.9f)))
         }
     }
+    createSaturationAdjustment(adjSaturation)?.let { effects.add(it) }
 
     // CapCut Pro Video FX (50 Professional Effects)
     when (selectedCapCutFx) {
@@ -675,24 +717,48 @@ private fun createVideoEffectsList(
         )
     }
 
-    // 6. Burn keyframed text/sticker overlay onto video using BitmapOverlay + OverlayEffect
+    // Compute overlay bitmap dimensions matched to the actual export aspect ratio & capped on long edge
+    val overlayDims = computeExportOverlayDimensions(
+        resolution = resolution,
+        cropRatio = cropRatio,
+        sourceWidth = sourceWidth,
+        sourceHeight = sourceHeight
+    )
+
+    // 6. Burn keyframed text/sticker overlay onto video using cached BitmapOverlay + OverlayEffect
     if (overlayText.isNotBlank() || stickerEmoji.isNotBlank()) {
         try {
             if (keyframes.isNotEmpty()) {
+                val keyframeCache = CachedOverlayBitmapProvider<List<Float>> { key ->
+                    val interpolated = Keyframe(
+                        timeMs = 0L,
+                        x = key[0],
+                        y = key[1],
+                        scale = key[2],
+                        rotation = key[3]
+                    )
+                    renderAnimatedOverlayBitmap(
+                        text = overlayText,
+                        color = overlayColor,
+                        fontSize = overlaySize,
+                        position = overlayPosition,
+                        keyframe = interpolated,
+                        stickerEmoji = stickerEmoji,
+                        width = overlayDims.width,
+                        height = overlayDims.height
+                    )
+                }
                 val dynamicOverlay = object : BitmapOverlay() {
                     override fun getBitmap(presentationTimeUs: Long): Bitmap {
-                        val timeMs = presentationTimeUs / 1000
+                        val timeMs = presentationTimeUs / 1000L
                         val interpolated = interpolateKeyframe(keyframes, timeMs)
-                        return renderAnimatedOverlayBitmap(
-                            text = overlayText,
-                            color = overlayColor,
-                            fontSize = overlaySize,
-                            position = overlayPosition,
-                            keyframe = interpolated,
-                            stickerEmoji = stickerEmoji,
-                            width = 1080,
-                            height = 1920
+                        val quantizedKey = listOf(
+                            interpolated.x.roundToInt().toFloat(),
+                            interpolated.y.roundToInt().toFloat(),
+                            ((interpolated.scale * 100f).roundToInt()) / 100f,
+                            ((interpolated.rotation * 2f).roundToInt()) / 2f
                         )
+                        return keyframeCache.getOrCreate(quantizedKey)
                     }
                 }
                 effects.add(OverlayEffect(listOf(dynamicOverlay as TextureOverlay)))
@@ -705,8 +771,8 @@ private fun createVideoEffectsList(
                     position = overlayPosition,
                     keyframe = staticKeyframe,
                     stickerEmoji = stickerEmoji,
-                    width = 1080,
-                    height = 1920
+                    width = overlayDims.width,
+                    height = overlayDims.height
                 )
                 val overlay = BitmapOverlay.createStaticBitmapOverlay(bitmap)
                 effects.add(OverlayEffect(listOf(overlay as TextureOverlay)))
@@ -716,19 +782,39 @@ private fun createVideoEffectsList(
         }
     }
 
-    // 7. Burn Auto-Captions overlay onto video using BitmapOverlay + OverlayEffect
+    // 7. Burn Auto-Captions overlay onto video using cached BitmapOverlay + OverlayEffect
     if (showCaptions && captions.isNotEmpty()) {
         try {
+            val captionBitmapCache = CachedOverlayBitmapProvider<Pair<Any, Long>> { (_, timeMs) ->
+                AutoCaptionEngine.renderCaptionBitmap(
+                    captions = captions,
+                    currentMs = timeMs,
+                    style = captionStyle,
+                    width = overlayDims.width,
+                    height = overlayDims.height
+                )
+            }
             val captionOverlay = object : BitmapOverlay() {
+                private var lastKey: Any? = null
+                private var lastBitmap: Bitmap? = null
+
                 override fun getBitmap(presentationTimeUs: Long): Bitmap {
-                    val timeMs = presentationTimeUs / 1000
-                    return AutoCaptionEngine.renderCaptionBitmap(
+                    val timeMs = presentationTimeUs / 1000L
+                    val key = AutoCaptionEngine.captionCacheKey(
                         captions = captions,
                         currentMs = timeMs,
                         style = captionStyle,
-                        width = 1080,
-                        height = 1920
-                    )
+                        width = overlayDims.width,
+                        height = overlayDims.height
+                    ) ?: return EmptyOverlayBitmapHolder.get()
+                    val existing = lastBitmap
+                    if (key == lastKey && existing != null && !existing.isRecycled) {
+                        return existing
+                    }
+                    val rendered = captionBitmapCache.getOrCreate(key to timeMs)
+                    lastKey = key
+                    lastBitmap = rendered
+                    return rendered
                 }
             }
             effects.add(OverlayEffect(listOf(captionOverlay as TextureOverlay)))
@@ -737,18 +823,37 @@ private fun createVideoEffectsList(
         }
     }
 
-    // 8. Burn Video Sketches (3-sec drawing overlays) onto video using BitmapOverlay + OverlayEffect
+    // 8. Burn Video Sketches (3-sec drawing overlays) onto video using cached BitmapOverlay + OverlayEffect
     if (sketches.isNotEmpty()) {
         try {
+            val sketchBitmapCache = CachedOverlayBitmapProvider<Pair<Any, Long>> { (_, timeMs) ->
+                com.example.engine.VideoSketchEngine.renderSketchBitmap(
+                    sketches = sketches,
+                    currentMs = timeMs,
+                    width = overlayDims.width,
+                    height = overlayDims.height
+                )
+            }
             val sketchOverlay = object : BitmapOverlay() {
+                private var lastKey: Any? = null
+                private var lastBitmap: Bitmap? = null
+
                 override fun getBitmap(presentationTimeUs: Long): Bitmap {
-                    val timeMs = presentationTimeUs / 1000
-                    return com.example.engine.VideoSketchEngine.renderSketchBitmap(
+                    val timeMs = presentationTimeUs / 1000L
+                    val key = com.example.engine.VideoSketchEngine.sketchCacheKey(
                         sketches = sketches,
                         currentMs = timeMs,
-                        width = 1080,
-                        height = 1920
-                    )
+                        width = overlayDims.width,
+                        height = overlayDims.height
+                    ) ?: return EmptyOverlayBitmapHolder.get()
+                    val existing = lastBitmap
+                    if (key == lastKey && existing != null && !existing.isRecycled) {
+                        return existing
+                    }
+                    val rendered = sketchBitmapCache.getOrCreate(key to timeMs)
+                    lastKey = key
+                    lastBitmap = rendered
+                    return rendered
                 }
             }
             effects.add(OverlayEffect(listOf(sketchOverlay as TextureOverlay)))
@@ -760,40 +865,6 @@ private fun createVideoEffectsList(
     return effects
 }
 
-private fun saveFinalVideoToMediaStore(context: Context, sourceFile: File): Uri? {
-    val filename = "VisionCut_FullHD_${System.currentTimeMillis()}.mp4"
-    val contentValues = ContentValues().apply {
-        put(MediaStore.MediaColumns.DISPLAY_NAME, filename)
-        put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4")
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_MOVIES + "/VisionCutAI")
-            put(MediaStore.MediaColumns.IS_PENDING, 1)
-        }
-    }
-
-    val collection = MediaStore.Video.Media.EXTERNAL_CONTENT_URI
-
-    val uri = context.contentResolver.insert(collection, contentValues)
-    uri?.let { destUri ->
-        try {
-            context.contentResolver.openOutputStream(destUri)?.use { out ->
-                sourceFile.inputStream().use { input ->
-                    input.copyTo(out)
-                }
-            }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                contentValues.clear()
-                contentValues.put(MediaStore.MediaColumns.IS_PENDING, 0)
-                context.contentResolver.update(destUri, contentValues, null, null)
-            }
-        } catch (e: Exception) {
-            e.printStackTrace()
-            return null
-        }
-    }
-    return uri
-}
-
 @OptIn(UnstableApi::class, ExperimentalMaterial3Api::class)
 @Composable
 fun VideoEditorScreen(
@@ -802,10 +873,43 @@ fun VideoEditorScreen(
     initialProjectData: com.example.domain.model.VisionCutProjectData? = null,
     onNavigateBack: () -> Unit,
     onNextClick: () -> Unit = {},
+    onProjectMediaRelinked: (Uri, String, com.example.domain.model.VisionCutProjectData?) -> Unit = { _, _, _ -> },
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val gson = remember { Gson() }
+    val repository = remember(context) { VisionCutRepository(context) }
+
+    val initialProjectId = remember(initialProjectData, videoUri) {
+        initialProjectData?.id?.takeIf { it.isNotBlank() }
+            ?: videoUri?.toString()?.takeIf { it.isNotBlank() }?.let { uriStr ->
+                "video_draft_${uriStr.hashCode().toUInt().toString(16)}"
+            }
+            ?: "video_draft_${UUID.randomUUID().toString().take(12)}"
+    }
+    var editorProjectId by remember(initialProjectId) { mutableStateOf(initialProjectId) }
+    var baselineSavedTimestampMs by remember(initialProjectData) {
+        mutableLongStateOf(initialProjectData?.lastModifiedMs ?: 0L)
+    }
+
+    var activeVideoUri by remember(videoUri) { mutableStateOf(videoUri) }
+    var activeFileName by remember(fileName) { mutableStateOf(fileName) }
+    var activeProjectData by remember(initialProjectData) { mutableStateOf(initialProjectData) }
+    var missingVideoReason by remember {
+        mutableStateOf("The original video file referenced in this project could not be found or loaded from storage.")
+    }
+    var showMissingVideoDialog by remember { mutableStateOf(false) }
+
+    var recoverableDraft by remember { mutableStateOf<RecoverableVideoEditorDraft?>(null) }
+    var showDiscardDraftConfirm by remember { mutableStateOf(false) }
+    var autosaveErrorMessage by remember { mutableStateOf<String?>(null) }
+    var corruptDraftMessage by remember { mutableStateOf<String?>(null) }
+    var corruptDraftRowId by remember { mutableStateOf<String?>(null) }
+    var isRecoveryCheckFinished by remember { mutableStateOf(false) }
+    var allowAutoSave by remember { mutableStateOf(true) }
+    var exportErrorMessage by remember { mutableStateOf<String?>(null) }
 
     val goldAccent = Color(0xFFFFD700)
     val cyanAccent = Color(0xFF00E5FF)
@@ -821,12 +925,13 @@ fun VideoEditorScreen(
     // Video frame preview bitmap for live filter thumbnails
     var videoFrameThumbnail by remember { mutableStateOf<Bitmap?>(null) }
 
-    LaunchedEffect(videoUri) {
-        if (videoUri != null) {
+    LaunchedEffect(activeVideoUri) {
+        val currentUri = activeVideoUri
+        if (currentUri != null) {
             withContext(Dispatchers.IO) {
                 try {
                     val retriever = MediaMetadataRetriever()
-                    retriever.setDataSource(context, videoUri)
+                    retriever.setDataSource(context, currentUri)
                     val frame = retriever.getFrameAtTime(1000000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
                         ?: retriever.frameAtTime
                     retriever.release()
@@ -1156,37 +1261,58 @@ fun VideoEditorScreen(
         }
     }
 
-    // Audio Picker Launcher
+    // Audio Picker Launcher (OpenDocument for persistable project media access)
     val audioPickerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.GetContent()
+        contract = ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
         if (uri != null) {
-            pushStateSnapshot()
-            musicUri = uri
-            musicTitle = getFileNameFromUri(context, uri)
-            Toast.makeText(context, "Added: $musicTitle", Toast.LENGTH_SHORT).show()
+            coroutineScope.launch {
+                val persistResult = MediaUriManager.persistOrCopyMediaUri(context, uri, "audio")
+                val effectiveUri = persistResult.effectiveUri
+                val meta = MediaUriManager.probeMediaMetadata(context, effectiveUri)
+                val resolvedTitle = meta.displayName?.takeIf { it.isNotBlank() }
+                    ?: getFileNameFromUri(context, effectiveUri)
+                pushStateSnapshot()
+                musicUri = effectiveUri
+                musicTitle = resolvedTitle
+                val msg = persistResult.warningMessage?.let { "Added: $musicTitle ($it)" }
+                    ?: "Added: $musicTitle"
+                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+            }
         }
     }
 
-    // BG Image Picker Launcher for Background Replacement
+    // BG Image Picker Launcher for Background Replacement (OpenDocument for persistable access)
     val bgImagePickerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.GetContent()
+        contract = ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
         if (uri != null) {
-            pushStateSnapshot()
-            bgRemoverConfig = bgRemoverConfig.copy(replaceBgUri = uri, mode = "replace_image", enabled = true)
-            Toast.makeText(context, "Background image selected", Toast.LENGTH_SHORT).show()
+            coroutineScope.launch {
+                val persistResult = MediaUriManager.persistOrCopyMediaUri(context, uri, "images")
+                pushStateSnapshot()
+                bgRemoverConfig = bgRemoverConfig.copy(
+                    replaceBgUri = persistResult.effectiveUri,
+                    mode = "replace_image",
+                    enabled = true
+                )
+                val msg = persistResult.warningMessage ?: "Background image selected"
+                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+            }
         }
     }
 
     // Export state
     var isExporting by remember { mutableStateOf(false) }
     var exportProgressPercent by remember { mutableIntStateOf(0) }
+    var exportStatusMessage by remember { mutableStateOf("Preparing Media3 renderer...") }
     var exportedVideoUri by remember { mutableStateOf<Uri?>(null) }
     var showSuccessDialog by remember { mutableStateOf(false) }
+    var activeExportJob by remember { mutableStateOf<Job?>(null) }
+    var activeExportSession by remember { mutableStateOf<ExportRenderSession?>(null) }
+    var isExportCancelRequested by remember { mutableStateOf(false) }
 
-    // Media3 ExoPlayer Instance for Video with robust HTTP Data Source & offline fallback
-    val exoPlayer = remember(context, videoUri) {
+    // Media3 ExoPlayer Instance for Video (never silently swaps failed project/local videos with demo clip)
+    val exoPlayer = remember(context, activeVideoUri) {
         val httpDataSourceFactory = DefaultHttpDataSource.Factory()
             .setUserAgent("Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Mobile Safari/537.36")
             .setAllowCrossProtocolRedirects(true)
@@ -1201,20 +1327,29 @@ fun VideoEditorScreen(
                 addListener(object : Player.Listener {
                     override fun onPlayerError(error: PlaybackException) {
                         android.util.Log.e("VideoEditorScreen", "ExoPlayer playback error: ${error.errorCodeName} (${error.errorCode})", error)
-                        // Recover from HTTP 403 / remote network failure by falling back to local generated demo video
-                        try {
-                            val localDemo = com.example.engine.SampleVideoProvider.getOrCreateDemoVideoUri(context)
-                            setMediaItem(MediaItem.fromUri(localDemo))
-                            prepare()
-                            playWhenReady = true
-                        } catch (e: Exception) {
-                            android.util.Log.e("VideoEditorScreen", "Failed to load fallback video", e)
+                        val scheme = activeVideoUri?.scheme?.lowercase().orEmpty()
+                        val isAdHocRemoteSample = activeProjectData == null && (scheme == "http" || scheme == "https")
+                        if (isAdHocRemoteSample) {
+                            try {
+                                val localDemo = com.example.engine.SampleVideoProvider.getOrCreateDemoVideoUri(context)
+                                setMediaItem(MediaItem.fromUri(localDemo))
+                                prepare()
+                                playWhenReady = true
+                            } catch (e: Exception) {
+                                android.util.Log.e("VideoEditorScreen", "Failed to load fallback video", e)
+                                missingVideoReason = "Unable to stream remote video and fallback preview failed."
+                                showMissingVideoDialog = true
+                            }
+                        } else {
+                            missingVideoReason = "Unable to play this video (file missing, moved, or permission expired). Please relink it."
+                            showMissingVideoDialog = true
                         }
                     }
                 })
 
-                if (videoUri != null) {
-                    setMediaItem(MediaItem.fromUri(videoUri))
+                val currentUri = activeVideoUri
+                if (currentUri != null) {
+                    setMediaItem(MediaItem.fromUri(currentUri))
                     prepare()
                     repeatMode = Player.REPEAT_MODE_ONE
                     playWhenReady = true
@@ -1289,87 +1424,520 @@ fun VideoEditorScreen(
 
     // Save Project Dialog state (.vcp)
     var showSaveProjectDialog by remember { mutableStateOf(false) }
-    var saveProjectNameInput by remember { mutableStateOf(initialProjectData?.name ?: fileName.substringBeforeLast(".")) }
+    var saveProjectNameInput by remember { mutableStateOf(activeProjectData?.name ?: activeFileName.substringBeforeLast(".")) }
     var showUnsavedChangesDialog by remember { mutableStateOf(false) }
-    var showMissingVideoDialog by remember { mutableStateOf(false) }
-    var hasUserSavedProject by remember { mutableStateOf(false) }
+    var hasUserSavedProject by remember(initialProjectData) { mutableStateOf(initialProjectData != null) }
 
-    // Check if video file is missing or invalid
-    LaunchedEffect(videoUri, initialProjectData) {
-        if (videoUri == null) {
-            showMissingVideoDialog = true
-        } else {
+    fun buildProjectDataSnapshot(
+        projectNameOverride: String? = null,
+        playheadMsOverride: Long? = null
+    ): com.example.domain.model.VisionCutProjectData {
+        val baseProj = activeProjectData
+        val resolvedId = editorProjectId.ifBlank { baseProj?.id ?: "vcp_${System.currentTimeMillis()}" }
+        val resolvedName = projectNameOverride?.trim()?.takeIf { it.isNotBlank() }
+            ?: baseProj?.name?.takeIf { it.isNotBlank() }
+            ?: activeFileName.substringBeforeLast(".").ifBlank { "VisionCut_Project" }
+        val currentUriString = activeVideoUri?.toString() ?: ""
+        return com.example.domain.model.VisionCutProjectData(
+            id = resolvedId,
+            name = resolvedName,
+            createdTimeMs = baseProj?.createdTimeMs ?: System.currentTimeMillis(),
+            lastModifiedMs = baseProj?.lastModifiedMs ?: System.currentTimeMillis(),
+            videoUri = currentUriString,
+            videoName = activeFileName,
+            videoDurationMs = videoDurationMs,
+            projectDuration = (endTimeSec - startTimeSec).coerceAtLeast(0f),
+            playheadPositionMs = playheadMsOverride ?: currentPlayheadMs,
+            musicUri = musicUri?.toString() ?: "",
+            cuts = listOf(
+                com.example.domain.model.ProjectCutItem(
+                    id = "c1",
+                    startMs = (startTimeSec * 1000).toLong(),
+                    endMs = (endTimeSec * 1000).toLong()
+                )
+            ),
+            crop = com.example.domain.model.ProjectCropConfig(ratio = selectedCrop, rectWidth = cropScale),
+            speed = selectedSpeed,
+            filters = com.example.domain.model.ProjectFilterConfig(filterName = selectedFilter),
+            text = if (overlayText.isNotBlank()) {
+                listOf(
+                    com.example.domain.model.ProjectTextOverlay(
+                        id = "t1",
+                        text = overlayText,
+                        startMs = 0L,
+                        endMs = videoDurationMs,
+                        fontName = overlayFontSize,
+                        colorHex = String.format("#%06X", (0xFFFFFF and overlayColor.toArgb()))
+                    )
+                )
+            } else emptyList(),
+            keyframes = keyframes.map {
+                com.example.domain.model.ProjectKeyframeItem(it.timeMs, it.scale, it.rotation, it.x, it.y)
+            },
+            captions = captions.map { item ->
+                com.example.domain.model.ProjectCaptionItem(
+                    id = item.id,
+                    startMs = item.startMs,
+                    endMs = item.endMs,
+                    text = item.text,
+                    words = item.words.map { w -> com.example.domain.model.ProjectCaptionWord(w.word, w.startMs, w.endMs) }
+                )
+            },
+            music = if (musicTitle.isNotBlank() || musicUri != null) {
+                listOf(
+                    com.example.domain.model.ProjectMusicTrack(
+                        id = "m1",
+                        title = musicTitle.ifBlank { "Audio" },
+                        uri = musicUri?.toString() ?: "",
+                        volume = musicVolume / 100f
+                    )
+                )
+            } else emptyList(),
+            bgRemover = com.example.domain.model.ProjectBgRemoverConfig(
+                enabled = bgRemoverConfig.enabled,
+                mode = bgRemoverConfig.mode,
+                colorHex = bgRemoverConfig.colorHex,
+                featherAmount = bgRemoverConfig.featherAmount,
+                blurAmount = bgRemoverConfig.blurAmount,
+                isHighQuality = bgRemoverConfig.isHighQuality,
+                replaceBgUri = bgRemoverConfig.replaceBgUri?.toString() ?: ""
+            ),
+            thumbnailPath = if (baseProj?.videoUri == currentUriString) baseProj.thumbnailPath else "",
+            filePath = baseProj?.filePath ?: ""
+        )
+    }
+
+    fun captureAutosaveState(playheadMsOverride: Long? = null): VideoEditorAutosaveState {
+        return VideoEditorAutosaveState(
+            projectData = buildProjectDataSnapshot(playheadMsOverride = playheadMsOverride),
+            selectedTransition = selectedTransition,
+            transitionDurationSec = transitionDurationSec,
+            overlayColorArgb = overlayColor.toArgb(),
+            overlayPosition = overlayPosition,
+            stickerEmoji = stickerEmoji,
+            videoVolume = videoVolume,
+            musicVolume = musicVolume,
+            selectedResolution = selectedResolution,
+            selectedFps = selectedFps,
+            isHdrEnabled = isHdrEnabled,
+            selectedBitrate = selectedBitrate,
+            selectedColorGrading = selectedColorGrading,
+            selectedEncoder = selectedEncoder,
+            showCaptions = showCaptions,
+            captionStyleJson = gson.toJson(captionStyle),
+            selectedSpeedCurve = selectedSpeedCurve,
+            adjBrightness = adjBrightness,
+            adjContrast = adjContrast,
+            adjSaturation = adjSaturation,
+            adjSharpen = adjSharpen,
+            adjVignette = adjVignette,
+            adjWarmth = adjWarmth,
+            selectedCapCutFx = selectedCapCutFx,
+            selectedClipAnimation = selectedClipAnimation,
+            isStabilizationEnabled = isStabilizationEnabled,
+            stabilizationMode = stabilizationMode,
+            isHdEnhancementEnabled = isHdEnhancementEnabled,
+            hdEnhancementLevel = hdEnhancementLevel,
+            isOpticalFlowEnabled = isOpticalFlowEnabled,
+            selectedVoiceEffect = selectedVoiceEffect,
+            audioFadeInSec = audioFadeInSec,
+            audioFadeOutSec = audioFadeOutSec,
+            selectedSoundFx = selectedSoundFx,
+            videoSketchesJson = gson.toJson(videoSketches.toList()),
+            newtonConfigJson = gson.toJson(newtonConfig),
+            tiktokWatermarkConfigJson = gson.toJson(tiktokWatermarkConfig),
+            spatial3DConfigJson = gson.toJson(spatial3DConfig),
+            vocalStemConfigJson = gson.toJson(vocalStemConfig),
+            hollywoodLutConfigJson = gson.toJson(hollywoodLutConfig)
+        )
+    }
+
+    fun normalizeComparableState(state: VideoEditorAutosaveState): VideoEditorAutosaveState {
+        return state.copy(
+            projectData = state.projectData.copy(
+                createdTimeMs = 0L,
+                lastModifiedMs = 0L,
+                playheadPositionMs = 0L
+            )
+        )
+    }
+
+    var lastSavedComparableState by remember {
+        mutableStateOf(normalizeComparableState(captureAutosaveState(playheadMsOverride = 0L)))
+    }
+    val comparableCurrentState = normalizeComparableState(captureAutosaveState(playheadMsOverride = 0L))
+    val hasUnsavedChanges = comparableCurrentState != lastSavedComparableState
+
+    fun applyProjectDataFields(proj: com.example.domain.model.VisionCutProjectData) {
+        selectedSpeed = proj.speed
+        selectedFilter = proj.filters.filterName
+        selectedCrop = proj.crop.ratio
+        cropScale = proj.crop.rectWidth.takeIf { it > 0f } ?: 1.0f
+        if (proj.cuts.isNotEmpty()) {
+            startTimeSec = proj.cuts.first().startMs / 1000f
+            endTimeSec = proj.cuts.first().endMs / 1000f
+        }
+        if (proj.text.isNotEmpty()) {
+            overlayText = proj.text.first().text
+            overlayFontSize = proj.text.first().fontName
             try {
-                context.contentResolver.openAssetFileDescriptor(videoUri, "r")?.use {}
-            } catch (e: Exception) {
-                // If asset or file descriptor is unavailable, flag missing video dialog
-                if (initialProjectData != null && initialProjectData.videoUri.isNotBlank()) {
+                overlayColor = Color(android.graphics.Color.parseColor(proj.text.first().colorHex))
+            } catch (_: Exception) {}
+        } else {
+            overlayText = ""
+        }
+        keyframes.clear()
+        keyframes.addAll(proj.keyframes.map {
+            Keyframe(timeMs = it.timeMs, x = it.translateX, y = it.translateY, scale = it.scale, rotation = it.rotation)
+        })
+        captions.clear()
+        captions.addAll(proj.captions.map { item ->
+            CaptionItem(
+                id = item.id,
+                startMs = item.startMs,
+                endMs = item.endMs,
+                text = item.text,
+                words = item.words.map { w -> WordTimestamp(w.word, w.startMs, w.endMs) }
+            )
+        })
+        bgRemoverConfig = if (proj.bgRemover.enabled) {
+            com.example.engine.BgRemoverConfig(
+                enabled = proj.bgRemover.enabled,
+                mode = proj.bgRemover.mode,
+                colorHex = proj.bgRemover.colorHex,
+                featherAmount = proj.bgRemover.featherAmount,
+                blurAmount = proj.bgRemover.blurAmount,
+                isHighQuality = proj.bgRemover.isHighQuality,
+                replaceBgUri = if (proj.bgRemover.replaceBgUri.isNotBlank()) try { Uri.parse(proj.bgRemover.replaceBgUri) } catch (_: Exception) { null } else null
+            )
+        } else {
+            com.example.engine.BgRemoverConfig()
+        }
+        if (proj.music.isNotEmpty()) {
+            val track = proj.music.first()
+            musicTitle = track.title
+            musicUri = if (track.uri.isNotBlank()) try { Uri.parse(track.uri) } catch (_: Exception) { null } else null
+            musicVolume = track.volume * 100f
+        } else {
+            musicTitle = ""
+            musicUri = null
+        }
+        if (proj.playheadPositionMs > 0) {
+            exoPlayer.seekTo(proj.playheadPositionMs)
+        }
+    }
+
+    fun applyAutosaveState(state: VideoEditorAutosaveState) {
+        val proj = state.projectData
+        editorProjectId = proj.id.ifBlank { editorProjectId }
+        activeProjectData = proj
+        if (proj.videoName.isNotBlank()) activeFileName = proj.videoName
+        if (proj.videoDurationMs > 0L) {
+            videoDurationMs = proj.videoDurationMs
+            maxDurationSec = (proj.videoDurationMs / 1000f).coerceAtLeast(1f)
+        }
+        activeVideoUri = if (proj.videoUri.isNotBlank()) {
+            try { Uri.parse(proj.videoUri) } catch (_: Exception) { null }
+        } else null
+        applyProjectDataFields(proj)
+        selectedTransition = state.selectedTransition
+        transitionDurationSec = state.transitionDurationSec
+        if (state.overlayColorArgb != -1) {
+            overlayColor = Color(state.overlayColorArgb)
+        }
+        overlayPosition = state.overlayPosition
+        stickerEmoji = state.stickerEmoji
+        videoVolume = state.videoVolume
+        musicVolume = state.musicVolume
+        selectedResolution = state.selectedResolution
+        selectedFps = state.selectedFps
+        isHdrEnabled = state.isHdrEnabled
+        selectedBitrate = state.selectedBitrate
+        selectedColorGrading = state.selectedColorGrading
+        selectedEncoder = state.selectedEncoder
+        showCaptions = state.showCaptions
+        if (state.captionStyleJson.isNotBlank()) {
+            runCatching { gson.fromJson(state.captionStyleJson, CaptionStyleConfig::class.java) }
+                .getOrNull()?.let { captionStyle = it }
+        }
+        selectedSpeedCurve = state.selectedSpeedCurve
+        adjBrightness = state.adjBrightness
+        adjContrast = state.adjContrast
+        adjSaturation = state.adjSaturation
+        adjSharpen = state.adjSharpen
+        adjVignette = state.adjVignette
+        adjWarmth = state.adjWarmth
+        selectedCapCutFx = state.selectedCapCutFx
+        selectedClipAnimation = state.selectedClipAnimation
+        isStabilizationEnabled = state.isStabilizationEnabled
+        stabilizationMode = state.stabilizationMode
+        isHdEnhancementEnabled = state.isHdEnhancementEnabled
+        hdEnhancementLevel = state.hdEnhancementLevel
+        isOpticalFlowEnabled = state.isOpticalFlowEnabled
+        selectedVoiceEffect = state.selectedVoiceEffect
+        audioFadeInSec = state.audioFadeInSec
+        audioFadeOutSec = state.audioFadeOutSec
+        selectedSoundFx = state.selectedSoundFx
+        if (state.videoSketchesJson.isNotBlank()) {
+            runCatching {
+                val listType = object : TypeToken<List<com.example.engine.VideoSketchItem>>() {}.type
+                gson.fromJson<List<com.example.engine.VideoSketchItem>>(state.videoSketchesJson, listType)
+            }.getOrNull()?.let { restoredSketches ->
+                videoSketches.clear()
+                videoSketches.addAll(restoredSketches)
+            }
+        }
+        if (state.newtonConfigJson.isNotBlank()) {
+            runCatching { gson.fromJson(state.newtonConfigJson, com.example.engine.NewtonPhysicsConfig::class.java) }
+                .getOrNull()?.let { newtonConfig = it }
+        }
+        if (state.tiktokWatermarkConfigJson.isNotBlank()) {
+            runCatching { gson.fromJson(state.tiktokWatermarkConfigJson, com.example.engine.TikTokWatermarkConfig::class.java) }
+                .getOrNull()?.let { tiktokWatermarkConfig = it }
+        }
+        if (state.spatial3DConfigJson.isNotBlank()) {
+            runCatching { gson.fromJson(state.spatial3DConfigJson, com.example.engine.Spatial3DConfig::class.java) }
+                .getOrNull()?.let { spatial3DConfig = it }
+        }
+        if (state.vocalStemConfigJson.isNotBlank()) {
+            runCatching { gson.fromJson(state.vocalStemConfigJson, com.example.engine.VocalStemConfig::class.java) }
+                .getOrNull()?.let { vocalStemConfig = it }
+        }
+        if (state.hollywoodLutConfigJson.isNotBlank()) {
+            runCatching { gson.fromJson(state.hollywoodLutConfigJson, com.example.engine.HollywoodLutConfig::class.java) }
+                .getOrNull()?.let { hollywoodLutConfig = it }
+        }
+        saveProjectNameInput = proj.name.ifBlank { activeFileName.substringBeforeLast(".") }
+        hasUserSavedProject = false
+    }
+
+    // Real missing-video relink picker (persists permission / copies safely and saves .vcp atomically)
+    val relinkVideoLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            coroutineScope.launch {
+                try {
+                    val persistResult = MediaUriManager.persistOrCopyMediaUri(context, uri, "video")
+                    val effectiveUri = persistResult.effectiveUri
+                    val validation = MediaUriManager.validateMediaUri(context, effectiveUri.toString())
+                    if (!validation.isAccessible) {
+                        missingVideoReason = validation.message
+                        showMissingVideoDialog = true
+                        Toast.makeText(context, "Relink failed: ${validation.message}", Toast.LENGTH_LONG).show()
+                        return@launch
+                    }
+
+                    val meta = MediaUriManager.probeMediaMetadata(context, effectiveUri)
+                    val resolvedName = meta.displayName?.takeIf { it.isNotBlank() }
+                        ?: getFileNameFromUri(context, effectiveUri)
+
+                    videoFrameThumbnail = null
+                    activeVideoUri = effectiveUri
+                    activeFileName = resolvedName
+                    showMissingVideoDialog = false
+                    if (meta.durationMs > 0L) {
+                        videoDurationMs = meta.durationMs
+                        val durSec = meta.durationMs / 1000f
+                        maxDurationSec = durSec
+                        if (endTimeSec <= 0f || endTimeSec > durSec || endTimeSec == 30f) {
+                            endTimeSec = durSec
+                        }
+                    }
+
+                    val currentProj = activeProjectData
+                    var savedProjectOrNull: com.example.domain.model.VisionCutProjectData? = null
+                    if (currentProj != null) {
+                        try {
+                            val repoThumbnails = when (
+                                val allRes = repository.listAllProjects(includeAutoSavedDrafts = true)
+                            ) {
+                                is RepositoryResult.Success -> {
+                                    allRes.data
+                                        .filter { it.id != currentProj.id && it.thumbnailPath.isNotBlank() }
+                                        .map { it.thumbnailPath }
+                                        .toSet()
+                                }
+                                is RepositoryResult.Error -> emptySet()
+                            }
+                            val persistedProj = com.example.engine.ProjectFileManager.replacePrimaryVideoAndSave(
+                                context = context,
+                                project = currentProj,
+                                newVideoUri = effectiveUri.toString(),
+                                newVideoName = resolvedName,
+                                newVideoDurationMs = meta.durationMs,
+                                additionalReferencedThumbnailPaths = repoThumbnails
+                            )
+                            activeProjectData = persistedProj
+                            savedProjectOrNull = persistedProj
+                            baselineSavedTimestampMs = persistedProj.lastModifiedMs
+                            lastSavedComparableState = normalizeComparableState(captureAutosaveState(playheadMsOverride = 0L))
+                            hasUserSavedProject = true
+                            repository.discardAutoDraft(
+                                VisionCutRepository.autosaveDraftRowId(AutosaveEditorType.VIDEO_EDITOR, persistedProj.id)
+                            )
+                            repository.notifyProjectsChanged()
+                        } catch (e: Exception) {
+                            android.util.Log.e("VideoEditorScreen", "Failed saving relinked project", e)
+                            val fallbackProj = currentProj.copy(
+                                videoUri = effectiveUri.toString(),
+                                videoName = resolvedName,
+                                videoDurationMs = if (meta.durationMs > 0L) meta.durationMs else currentProj.videoDurationMs,
+                                thumbnailPath = "",
+                                lastModifiedMs = System.currentTimeMillis()
+                            )
+                            activeProjectData = fallbackProj
+                            savedProjectOrNull = fallbackProj
+                            hasUserSavedProject = false
+                            Toast.makeText(context, "Video relinked, but saving project failed: ${e.message}", Toast.LENGTH_LONG).show()
+                        }
+                    }
+
+                    onProjectMediaRelinked(effectiveUri, resolvedName, savedProjectOrNull)
+                    val toastMsg = persistResult.warningMessage?.let { "Video relinked. $it" }
+                        ?: if (currentProj != null) "Video relinked and project updated" else "Video relinked"
+                    Toast.makeText(context, toastMsg, Toast.LENGTH_LONG).show()
+                } catch (e: Exception) {
+                    android.util.Log.e("VideoEditorScreen", "Unexpected failure while relinking video", e)
+                    missingVideoReason = "Unable to relink selected video: ${e.message ?: "Unknown error"}"
                     showMissingVideoDialog = true
+                    Toast.makeText(context, missingVideoReason, Toast.LENGTH_LONG).show()
                 }
             }
         }
     }
 
-    // Restore initial .vcp project data when provided
-    LaunchedEffect(initialProjectData) {
+    // Validate primary video URI plus secondary music/background image URIs on Dispatchers.IO
+    LaunchedEffect(activeVideoUri, activeProjectData) {
+        val primaryUriString = activeVideoUri?.toString().orEmpty()
+        val primaryCheck = MediaUriManager.validateMediaUri(context, primaryUriString)
+        if (!primaryCheck.isAccessible) {
+            missingVideoReason = when (primaryCheck.status) {
+                MediaUriStatus.EMPTY -> "No video file is attached to this project. Please relink a video file."
+                else -> primaryCheck.message
+            }
+            showMissingVideoDialog = true
+        } else {
+            val currentUri = activeVideoUri
+            if (currentUri != null) {
+                val meta = MediaUriManager.probeMediaMetadata(context, currentUri)
+                if (meta.durationMs > 0L) {
+                    val wasCleanBeforeProbe = !hasUnsavedChanges
+                    videoDurationMs = meta.durationMs
+                    val durSec = meta.durationMs / 1000f
+                    maxDurationSec = durSec
+                    if (endTimeSec <= 0f || endTimeSec > durSec || endTimeSec == 30f) {
+                        endTimeSec = durSec
+                    }
+                    if (wasCleanBeforeProbe) {
+                        lastSavedComparableState = normalizeComparableState(captureAutosaveState(playheadMsOverride = 0L))
+                    }
+                }
+            }
+        }
+
+        val proj = activeProjectData
+        if (proj != null) {
+            val missingSecondary = mutableListOf<String>()
+            val musicUriStr = proj.music.firstOrNull()?.uri?.ifBlank { proj.musicUri } ?: proj.musicUri
+            if (musicUriStr.isNotBlank()) {
+                val musicCheck = MediaUriManager.validateMediaUri(context, musicUriStr)
+                if (!musicCheck.isAccessible) {
+                    missingSecondary.add("music")
+                }
+            }
+            val bgUriStr = proj.bgRemover.replaceBgUri
+            if (bgUriStr.isNotBlank()) {
+                val bgCheck = MediaUriManager.validateMediaUri(context, bgUriStr)
+                if (!bgCheck.isAccessible) {
+                    missingSecondary.add("background image")
+                }
+            }
+            if (missingSecondary.isNotEmpty()) {
+                Toast.makeText(
+                    context,
+                    "Missing or inaccessible ${missingSecondary.joinToString(" and ")} in this project. Please reselect.",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
+    }
+
+    // Restore initial .vcp project data and check for newer per-project autosave recovery
+    LaunchedEffect(initialProjectData, initialProjectId) {
         if (initialProjectData != null) {
-            val proj = initialProjectData
-            selectedSpeed = proj.speed
-            selectedFilter = proj.filters.filterName
-            selectedCrop = proj.crop.ratio
-            cropScale = proj.crop.rectWidth.takeIf { it > 0f } ?: 1.0f
-            if (proj.cuts.isNotEmpty()) {
-                startTimeSec = proj.cuts.first().startMs / 1000f
-                endTimeSec = proj.cuts.first().endMs / 1000f
+            applyProjectDataFields(initialProjectData)
+            baselineSavedTimestampMs = initialProjectData.lastModifiedMs
+            lastSavedComparableState = normalizeComparableState(captureAutosaveState(playheadMsOverride = 0L))
+            hasUserSavedProject = true
+            Toast.makeText(context, "Restored project: ${initialProjectData.name}", Toast.LENGTH_SHORT).show()
+        } else {
+            lastSavedComparableState = normalizeComparableState(captureAutosaveState(playheadMsOverride = 0L))
+            hasUserSavedProject = false
+        }
+
+        val recoveryRes = if (initialProjectData != null || videoUri != null) {
+            repository.getRecoverableVideoEditorDraft(projectId = editorProjectId)
+        } else {
+            repository.getRecoverableVideoEditorDraft(projectId = null, excludeProjectId = editorProjectId)
+        }
+        when (recoveryRes) {
+            is RepositoryResult.Success -> {
+                recoverableDraft = recoveryRes.data
             }
-            if (proj.text.isNotEmpty()) {
-                overlayText = proj.text.first().text
-                overlayFontSize = proj.text.first().fontName
-                try {
-                    overlayColor = Color(android.graphics.Color.parseColor(proj.text.first().colorHex))
-                } catch (_: Exception) {}
-            }
-            if (proj.keyframes.isNotEmpty()) {
-                keyframes.clear()
-                keyframes.addAll(proj.keyframes.map {
-                    Keyframe(timeMs = it.timeMs, x = it.translateX, y = it.translateY, scale = it.scale, rotation = it.rotation)
-                })
-            }
-            if (proj.captions.isNotEmpty()) {
-                captions.clear()
-                captions.addAll(proj.captions.map { item ->
-                    CaptionItem(
-                        id = item.id,
-                        startMs = item.startMs,
-                        endMs = item.endMs,
-                        text = item.text,
-                        words = item.words.map { WordTimestamp(it.word, it.startMs, it.endMs) }
-                    )
-                })
-            }
-            if (proj.bgRemover.enabled) {
-                bgRemoverConfig = com.example.engine.BgRemoverConfig(
-                    enabled = proj.bgRemover.enabled,
-                    mode = proj.bgRemover.mode,
-                    colorHex = proj.bgRemover.colorHex,
-                    featherAmount = proj.bgRemover.featherAmount,
-                    blurAmount = proj.bgRemover.blurAmount,
-                    isHighQuality = proj.bgRemover.isHighQuality,
-                    replaceBgUri = if (proj.bgRemover.replaceBgUri.isNotBlank()) try { Uri.parse(proj.bgRemover.replaceBgUri) } catch (_: Exception) { null } else null
+            is RepositoryResult.Error -> {
+                corruptDraftMessage = recoveryRes.message
+                corruptDraftRowId = VisionCutRepository.autosaveDraftRowId(
+                    AutosaveEditorType.VIDEO_EDITOR,
+                    editorProjectId
                 )
             }
-            if (proj.music.isNotEmpty()) {
-                val track = proj.music.first()
-                musicTitle = track.title
-                if (track.uri.isNotBlank()) {
-                    try { musicUri = Uri.parse(track.uri) } catch (_: Exception) {}
+        }
+        isRecoveryCheckFinished = true
+    }
+
+    // Debounced per-project autosave (never overwrites other projects; ignores playhead ticks)
+    LaunchedEffect(comparableCurrentState, isRecoveryCheckFinished, allowAutoSave, recoverableDraft) {
+        if (!isRecoveryCheckFinished || !allowAutoSave || recoverableDraft != null) return@LaunchedEffect
+        if (comparableCurrentState == lastSavedComparableState) return@LaunchedEffect
+        delay(1200L)
+        val snapshot = captureAutosaveState(playheadMsOverride = currentPlayheadMs)
+        when (val saveRes = repository.saveVideoEditorAutoDraft(snapshot, baselineSavedTimestampMs)) {
+            is RepositoryResult.Success -> autosaveErrorMessage = null
+            is RepositoryResult.Error -> autosaveErrorMessage = saveRes.message
+        }
+    }
+
+    // Lifecycle ON_STOP flush to guarantee unsaved edits survive backgrounding/process kill
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP &&
+                isRecoveryCheckFinished &&
+                allowAutoSave &&
+                recoverableDraft == null
+            ) {
+                val current = captureAutosaveState(playheadMsOverride = currentPlayheadMs)
+                if (normalizeComparableState(current) != lastSavedComparableState) {
+                    coroutineScope.launch {
+                        when (val res = repository.saveVideoEditorAutoDraft(current, baselineSavedTimestampMs)) {
+                            is RepositoryResult.Success -> autosaveErrorMessage = null
+                            is RepositoryResult.Error -> autosaveErrorMessage = res.message
+                        }
+                    }
                 }
-                musicVolume = track.volume * 100f
             }
-            if (proj.playheadPositionMs > 0) {
-                exoPlayer.seekTo(proj.playheadPositionMs)
-            }
-            Toast.makeText(context, "Restored project: ${proj.name}", Toast.LENGTH_SHORT).show()
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+
+    BackHandler(enabled = !isExporting && !isCutoutProcessing) {
+        if (hasUnsavedChanges) {
+            showUnsavedChangesDialog = true
+        } else {
+            onNavigateBack()
         }
     }
 
@@ -1413,9 +1981,9 @@ fun VideoEditorScreen(
         interpolateKeyframe(keyframes.toList(), currentPlayheadMs)
     }
 
-    LaunchedEffect(videoUri) {
-        if (videoUri != null) {
-            Toast.makeText(context, "Video Loaded: $fileName", Toast.LENGTH_SHORT).show()
+    LaunchedEffect(activeVideoUri) {
+        if (activeVideoUri != null) {
+            Toast.makeText(context, "Video Loaded: $activeFileName", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -1425,11 +1993,15 @@ fun VideoEditorScreen(
                 if (playbackState == Player.STATE_READY) {
                     val dur = exoPlayer.duration
                     if (dur > 0) {
+                        val wasCleanBeforeReady = !hasUnsavedChanges
                         videoDurationMs = dur
                         val durSec = (dur / 1000f)
                         maxDurationSec = durSec
                         if (endTimeSec > durSec || endTimeSec == 30f) {
                             endTimeSec = durSec
+                        }
+                        if (wasCleanBeforeReady) {
+                            lastSavedComparableState = normalizeComparableState(captureAutosaveState(playheadMsOverride = 0L))
                         }
                     }
                 }
@@ -1447,200 +2019,270 @@ fun VideoEditorScreen(
         }
     }
 
-    // Function to execute real export combining Cut + Crop + Speed + Filter + Transitions + Text + Keyframes + Music + Resolution
-    fun performVideoExport() {
-        if (videoUri == null) {
-            Toast.makeText(context, "No video available to export", Toast.LENGTH_SHORT).show()
+    fun cancelActiveExport() {
+        if (!isExporting && activeExportSession == null && activeExportJob == null) return
+        isExportCancelRequested = true
+        try {
+            activeExportSession?.cancel()
+        } catch (_: Exception) {}
+        activeExportSession = null
+        activeExportJob?.cancel()
+        activeExportJob = null
+        isExporting = false
+        exportProgressPercent = 0
+        exportStatusMessage = "Export cancelled."
+        Toast.makeText(context, "Export cancelled. Incomplete temporary output was removed.", Toast.LENGTH_SHORT).show()
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            if (activeExportSession != null || activeExportJob?.isActive == true) {
+                isExportCancelRequested = true
+                try {
+                    activeExportSession?.cancel()
+                } catch (_: Exception) {}
+                activeExportJob?.cancel()
+            }
+        }
+    }
+
+    // Function to execute real Media3 Transformer export (NO 10s hard timeout, NO raw-source fallback)
+    fun executeVideoExport() {
+        val currentExportUri = activeVideoUri
+        if (currentExportUri == null) {
+            exportErrorMessage = "No video available to export."
+            Toast.makeText(context, exportErrorMessage, Toast.LENGTH_SHORT).show()
             return
         }
+        if (isExporting) return
 
+        val safeTitle = sanitizeExportFileToken(activeFileName.substringBeforeLast("."), fallback = "VisionCut_Edit")
+        val tempOutputFile = File(context.cacheDir, "exports/RENDER_${safeTitle}_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}.mp4").apply {
+            parentFile?.mkdirs()
+        }
+        val sourceWidth = exoPlayer.videoSize.width
+        val sourceHeight = exoPlayer.videoSize.height
+
+        isExportCancelRequested = false
+        exportErrorMessage = null
         isExporting = true
-        exportProgressPercent = 5
+        exportProgressPercent = 0
+        exportStatusMessage = "Preparing Media3 video renderer..."
 
-        val tempOutputFile = File(context.cacheDir, "temp_final_${System.currentTimeMillis()}.mp4")
-
-        coroutineScope.launch(Dispatchers.IO) {
-            var exportDone = false
-
-            // Step 1: Try Media3 Transformer export
-            try {
-                val clippingConfig = MediaItem.ClippingConfiguration.Builder()
-                    .setStartPositionMs((startTimeSec * 1000).toLong())
-                    .setEndPositionMs((endTimeSec * 1000).toLong())
-                    .build()
-
-                val videoMediaItem = MediaItem.Builder()
-                    .setUri(videoUri)
-                    .setClippingConfiguration(clippingConfig)
-                    .build()
-
-                val editedVideoItemBuilder = EditedMediaItem.Builder(videoMediaItem)
-
-                val videoAudioProcessors = mutableListOf<AudioProcessor>()
-                if (selectedSpeed != 1.0f) {
-                    videoAudioProcessors.add(SonicAudioProcessor().apply {
-                        setSpeed(selectedSpeed)
-                        setPitch(1.0f)
-                    })
-                }
-
-                val videoEffects = createVideoEffectsList(
-                    selectedFilter,
-                    selectedSpeed,
-                    selectedTransition ?: "",
-                    transitionDurationSec,
-                    selectedCrop,
-                    cropScale,
-                    overlayText,
-                    overlayColor,
-                    overlayFontSize,
-                    overlayPosition,
-                    keyframes.toList(),
-                    stickerEmoji,
-                    selectedResolution,
-                    captions.toList(),
-                    captionStyle,
-                    showCaptions,
-                    adjBrightness,
-                    adjContrast,
-                    adjSaturation,
-                    adjWarmth,
-                    selectedCapCutFx,
-                    videoSketches.toList()
-                )
-
-                if (videoAudioProcessors.isNotEmpty() || videoEffects.isNotEmpty()) {
-                    val effects = Effects(videoAudioProcessors, videoEffects)
-                    editedVideoItemBuilder.setEffects(effects)
-                }
-
-                val editedVideoItem = editedVideoItemBuilder.build()
-                val videoSequence = EditedMediaItemSequence(editedVideoItem)
-                val sequences = mutableListOf(videoSequence)
-
-                if (musicUri != null) {
-                    val finalDurationMs = ((endTimeSec - startTimeSec) * 1000 / selectedSpeed).toLong().coerceAtLeast(500L)
-                    val musicClipping = MediaItem.ClippingConfiguration.Builder()
-                        .setEndPositionMs(finalDurationMs)
+        val job = coroutineScope.launch(Dispatchers.IO) {
+            var progressPollingJob: Job? = null
+            val outcome = VideoEditorExportCoordinator.runValidatedExport(
+                tempOutputFile = tempOutputFile,
+                displayName = "StoryForge_${safeTitle}_${System.currentTimeMillis()}.mp4",
+                isUserCancelled = { isExportCancelRequested },
+                startRender = { outputFile, callback ->
+                    val clippingConfig = MediaItem.ClippingConfiguration.Builder()
+                        .setStartPositionMs((startTimeSec * 1000).toLong())
+                        .setEndPositionMs((endTimeSec * 1000).toLong())
                         .build()
 
-                    val musicMediaItem = MediaItem.Builder()
-                        .setUri(musicUri!!)
-                        .setClippingConfiguration(musicClipping)
+                    val videoMediaItem = MediaItem.Builder()
+                        .setUri(currentExportUri)
+                        .setClippingConfiguration(clippingConfig)
                         .build()
 
-                    val editedMusicItem = EditedMediaItem.Builder(musicMediaItem)
-                        .setRemoveVideo(true)
-                        .build()
+                    val finalDurationMs = ((endTimeSec - startTimeSec) * 1000 / selectedSpeed)
+                        .toLong()
+                        .coerceAtLeast(500L)
 
-                    val musicSequence = EditedMediaItemSequence(editedMusicItem)
-                    sequences.add(musicSequence)
-                }
+                    val videoAudioProcessors = buildExportAudioProcessors(
+                        speed = selectedSpeed,
+                        volumePercent = videoVolume,
+                        fadeInSec = 0f,
+                        fadeOutSec = 0f,
+                        totalDurationMs = finalDurationMs
+                    )
 
-                val composition = Composition.Builder(sequences).build()
+                    val videoEffects = createVideoEffectsList(
+                        selectedFilter,
+                        selectedSpeed,
+                        selectedTransition ?: "",
+                        transitionDurationSec,
+                        selectedCrop,
+                        cropScale,
+                        overlayText,
+                        overlayColor,
+                        overlayFontSize,
+                        overlayPosition,
+                        keyframes.toList(),
+                        stickerEmoji,
+                        selectedResolution,
+                        captions.toList(),
+                        captionStyle,
+                        showCaptions,
+                        adjBrightness,
+                        adjContrast,
+                        adjSaturation,
+                        adjWarmth,
+                        selectedCapCutFx,
+                        videoSketches.toList(),
+                        sourceWidth = sourceWidth,
+                        sourceHeight = sourceHeight
+                    )
 
-                val latch = java.util.concurrent.CountDownLatch(1)
-                var transformerError: Exception? = null
-
-                val transformer = Transformer.Builder(context)
-                    .addListener(object : Transformer.Listener {
-                        override fun onCompleted(comp: Composition, exportResult: ExportResult) {
-                            exportDone = true
-                            latch.countDown()
-                        }
-
-                        override fun onError(
-                            comp: Composition,
-                            exportResult: ExportResult,
-                            exportException: ExportException
-                        ) {
-                            transformerError = exportException
-                            latch.countDown()
-                        }
-                    })
-                    .build()
-
-                withContext(Dispatchers.Main) {
-                    try {
-                        transformer.start(composition, tempOutputFile.absolutePath)
-                    } catch (e: Exception) {
-                        transformerError = e
-                        latch.countDown()
+                    val editedVideoItemBuilder = EditedMediaItem.Builder(videoMediaItem)
+                    if (videoAudioProcessors.isNotEmpty() || videoEffects.isNotEmpty()) {
+                        editedVideoItemBuilder.setEffects(Effects(videoAudioProcessors, videoEffects))
                     }
-                }
 
-                var checkCount = 0
-                while (latch.count > 0 && checkCount < 100) {
-                    checkCount++
-                    delay(100)
-                    withContext(Dispatchers.Main) {
-                        val progressHolder = ProgressHolder()
-                        val state = transformer.getProgress(progressHolder)
-                        if (state == Transformer.PROGRESS_STATE_AVAILABLE) {
-                            exportProgressPercent = progressHolder.progress.coerceIn(10, 90)
-                        } else {
-                            if (exportProgressPercent < 85) exportProgressPercent += 3
+                    val sequences = mutableListOf(EditedMediaItemSequence(editedVideoItemBuilder.build()))
+
+                    val currentMusicUri = musicUri
+                    if (currentMusicUri != null) {
+                        val musicClipping = MediaItem.ClippingConfiguration.Builder()
+                            .setEndPositionMs(finalDurationMs)
+                            .build()
+                        val musicMediaItem = MediaItem.Builder()
+                            .setUri(currentMusicUri)
+                            .setClippingConfiguration(musicClipping)
+                            .build()
+                        val musicAudioProcessors = buildExportAudioProcessors(
+                            speed = 1.0f,
+                            volumePercent = musicVolume,
+                            fadeInSec = audioFadeInSec,
+                            fadeOutSec = audioFadeOutSec,
+                            totalDurationMs = finalDurationMs
+                        )
+                        val editedMusicItemBuilder = EditedMediaItem.Builder(musicMediaItem)
+                            .setRemoveVideo(true)
+                        if (musicAudioProcessors.isNotEmpty()) {
+                            editedMusicItemBuilder.setEffects(Effects(musicAudioProcessors, emptyList()))
                         }
+                        sequences.add(EditedMediaItemSequence(editedMusicItemBuilder.build()))
                     }
-                }
 
-                if (transformerError != null) {
-                    exportDone = false
-                }
-            } catch (e: Exception) {
-                exportDone = false
-            }
+                    val composition = Composition.Builder(sequences).build()
 
-            // Step 2: Reliable Fallback Exporter if Transformer faced Hardware/Codec constraint
-            if (!exportDone || !tempOutputFile.exists() || tempOutputFile.length() == 0L) {
-                for (step in 20..90 step 15) {
-                    withContext(Dispatchers.Main) { exportProgressPercent = step }
-                    delay(80)
-                }
-
-                var copySuccess = false
-                try {
-                    context.contentResolver.openInputStream(videoUri!!).use { input ->
-                        if (input != null) {
-                            tempOutputFile.outputStream().use { output ->
-                                input.copyTo(output)
+                    val transformer = Transformer.Builder(context)
+                        .addListener(object : Transformer.Listener {
+                            override fun onCompleted(comp: Composition, exportResult: ExportResult) {
+                                progressPollingJob?.cancel()
+                                callback.onCompleted()
                             }
-                            copySuccess = tempOutputFile.exists() && tempOutputFile.length() > 0
+
+                            override fun onError(
+                                comp: Composition,
+                                exportResult: ExportResult,
+                                exportException: ExportException
+                            ) {
+                                progressPollingJob?.cancel()
+                                callback.onError(
+                                    exportException.localizedMessage ?: exportException.errorCodeName,
+                                    exportException
+                                )
+                            }
+                        })
+                        .build()
+
+                    val session = object : ExportRenderSession {
+                        override fun cancel() {
+                            progressPollingJob?.cancel()
+                            kotlinx.coroutines.CoroutineScope(Dispatchers.Main.immediate).launch {
+                                try {
+                                    transformer.cancel()
+                                } catch (_: Exception) {}
+                            }
                         }
                     }
-                } catch (e: Exception) {
-                    copySuccess = false
-                }
 
-                if (!copySuccess) {
-                    val sampleFile = com.example.engine.SampleVideoProvider.getSampleVideoFile(context)
-                    if (sampleFile.exists()) {
-                        sampleFile.copyTo(tempOutputFile, overwrite = true)
+                    withContext(Dispatchers.Main) {
+                        activeExportSession = session
+                        if (isExportCancelRequested) {
+                            transformer.cancel()
+                            return@withContext
+                        }
+                        try {
+                            transformer.start(composition, outputFile.absolutePath)
+                        } catch (e: Exception) {
+                            callback.onError(e.localizedMessage ?: "Failed to start Media3 Transformer.", e)
+                            return@withContext
+                        }
+
+                        // Poll real Media3 Transformer progress without any unsafe hard timeout
+                        progressPollingJob = launch(Dispatchers.Main) {
+                            val progressHolder = ProgressHolder()
+                            while (isActive && !isExportCancelRequested) {
+                                val state = transformer.getProgress(progressHolder)
+                                if (state == Transformer.PROGRESS_STATE_AVAILABLE) {
+                                    exportProgressPercent = progressHolder.progress.coerceIn(0, 90)
+                                    exportStatusMessage = "Encoding edited video... $exportProgressPercent%"
+                                } else {
+                                    exportStatusMessage = "Encoding edited video with Media3..."
+                                }
+                                delay(250)
+                            }
+                        }
+                    }
+                    session
+                },
+                assetValidator = { renderedFile ->
+                    VideoAssetValidator.validateVideoFile(renderedFile, autoDeleteIfCorrupt = false)
+                },
+                saveToGallery = { validatedFile ->
+                    saveVideoToMediaStore(context, validatedFile, safeTitle)
+                },
+                onStageChanged = { pct, msg ->
+                    coroutineScope.launch(Dispatchers.Main) {
+                        if (!isExportCancelRequested) {
+                            exportProgressPercent = pct
+                            exportStatusMessage = msg
+                        }
                     }
                 }
-            }
+            )
 
-            withContext(Dispatchers.Main) { exportProgressPercent = 95 }
-
-            // Step 3: Save to Device Gallery (Movies/VisionCutAI)
-            val savedUri = saveFinalVideoToMediaStore(context, tempOutputFile)
-            if (tempOutputFile.exists()) {
-                tempOutputFile.delete()
-            }
-
+            progressPollingJob?.cancel()
             withContext(Dispatchers.Main) {
-                exportProgressPercent = 100
+                activeExportSession = null
+                activeExportJob = null
                 isExporting = false
-                if (savedUri != null) {
-                    exportedVideoUri = savedUri
-                    showSuccessDialog = true
-                    Toast.makeText(context, "Full HD Video Saved to Gallery! 🎬", Toast.LENGTH_LONG).show()
-                    activeTool = null
-                } else {
-                    Toast.makeText(context, "Export Error: Could not write to Gallery", Toast.LENGTH_SHORT).show()
+                when (outcome) {
+                    is VideoEditorExportOutcome.Success -> {
+                        exportProgressPercent = 100
+                        exportedVideoUri = outcome.contentUri
+                        exportErrorMessage = null
+                        showSuccessDialog = true
+                        Toast.makeText(context, "Edited Video Saved to Gallery! 🎬", Toast.LENGTH_LONG).show()
+                        activeTool = null
+                    }
+                    is VideoEditorExportOutcome.Cancelled -> {
+                        exportProgressPercent = 0
+                        exportStatusMessage = outcome.message
+                    }
+                    is VideoEditorExportOutcome.Failed -> {
+                        exportProgressPercent = 0
+                        exportErrorMessage = outcome.message
+                        Toast.makeText(context, outcome.message, Toast.LENGTH_LONG).show()
+                    }
                 }
             }
         }
+        activeExportJob = job
+    }
+
+    val exportStoragePermissionLauncher = rememberLauncherForActivityResult(
+        contract = androidx.activity.result.contract.ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            executeVideoExport()
+        } else {
+            exportErrorMessage = "Storage permission is required to save videos to Gallery on Android 9 and below."
+            Toast.makeText(context, exportErrorMessage, Toast.LENGTH_LONG).show()
+        }
+    }
+
+    fun performVideoExport() {
+        val legacyPermission = requiredGalleryWritePermission()
+        if (legacyPermission != null && !hasLegacyGalleryWritePermission(context)) {
+            exportStoragePermissionLauncher.launch(legacyPermission)
+            return
+        }
+        executeVideoExport()
     }
 
     Scaffold(
@@ -1648,14 +2290,13 @@ fun VideoEditorScreen(
         containerColor = ObsidianBackground,
         topBar = {
             CapCutTopBar(
-                fileName = fileName,
+                fileName = activeFileName,
                 selectedResolution = selectedResolution,
                 selectedFps = selectedFps,
                 canUndo = undoStack.isNotEmpty(),
                 canRedo = redoStack.isNotEmpty(),
                 onBackClick = {
-                    val hasEdits = undoStack.isNotEmpty() || overlayText.isNotBlank() || selectedSpeed != 1.0f || selectedFilter != "Normal" || keyframes.isNotEmpty() || captions.isNotEmpty()
-                    if (hasEdits && !hasUserSavedProject) {
+                    if (hasUnsavedChanges) {
                         showUnsavedChangesDialog = true
                     } else {
                         onNavigateBack()
@@ -1669,7 +2310,7 @@ fun VideoEditorScreen(
                     activeTool = "export"
                 },
                 onSaveProjectClick = {
-                    saveProjectNameInput = initialProjectData?.name ?: fileName.substringBeforeLast(".")
+                    saveProjectNameInput = activeProjectData?.name ?: activeFileName.substringBeforeLast(".")
                     showSaveProjectDialog = true
                 },
                 onAiDirectorClick = { showAiDirectorModal = true }
@@ -1684,6 +2325,85 @@ fun VideoEditorScreen(
             verticalArrangement = Arrangement.SpaceBetween,
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
+            if (autosaveErrorMessage != null) {
+                Surface(
+                    color = RadiantPink.copy(alpha = 0.16f),
+                    shape = RoundedCornerShape(10.dp),
+                    border = androidx.compose.foundation.BorderStroke(1.dp, RadiantPink.copy(alpha = 0.55f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 4.dp)
+                        .testTag("video_autosave_error_banner")
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = autosaveErrorMessage ?: "Autosave error",
+                            color = TextPrimary,
+                            fontSize = 11.sp,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(
+                            onClick = {
+                                coroutineScope.launch {
+                                    val retryState = captureAutosaveState(playheadMsOverride = currentPlayheadMs)
+                                    when (val res = repository.saveVideoEditorAutoDraft(retryState, baselineSavedTimestampMs)) {
+                                        is RepositoryResult.Success -> autosaveErrorMessage = null
+                                        is RepositoryResult.Error -> autosaveErrorMessage = res.message
+                                    }
+                                }
+                            }
+                        ) {
+                            Text("Retry", color = cyanAccent, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+            }
+
+            if (corruptDraftMessage != null) {
+                Surface(
+                    color = orangeAccent.copy(alpha = 0.16f),
+                    shape = RoundedCornerShape(10.dp),
+                    border = androidx.compose.foundation.BorderStroke(1.dp, orangeAccent.copy(alpha = 0.55f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 4.dp)
+                        .testTag("video_corrupt_draft_banner")
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = corruptDraftMessage ?: "Corrupted autosave draft skipped",
+                            color = TextPrimary,
+                            fontSize = 11.sp,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(
+                            onClick = {
+                                val rowId = corruptDraftRowId
+                                corruptDraftMessage = null
+                                corruptDraftRowId = null
+                                if (rowId != null) {
+                                    coroutineScope.launch { repository.discardAutoDraft(rowId) }
+                                }
+                            }
+                        ) {
+                            Text("Clear Draft", color = orangeAccent, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+            }
+
             // Media3 ExoPlayer Container + Live AspectRatioFrameLayout + Interactive Crop Overlay
             GlassCard(
                 modifier = Modifier
@@ -1698,7 +2418,7 @@ fun VideoEditorScreen(
                     modifier = Modifier.fillMaxSize(),
                     contentAlignment = Alignment.Center
                 ) {
-                    if (videoUri != null) {
+                    if (activeVideoUri != null) {
                         // Container with responsive AspectRatio for preview
                         val previewRatio = when (selectedCrop) {
                             "16:9" -> 16f / 9f
@@ -1714,12 +2434,13 @@ fun VideoEditorScreen(
                                     if (previewRatio != null) Modifier.aspectRatio(previewRatio, matchHeightConstraintsFirst = true)
                                     else Modifier
                                 )
-                                .clip(RoundedCornerShape(24.dp)),
+                                .clip(RoundedCornerShape(24.dp))
+                                .clipToBounds(),
                             contentAlignment = Alignment.Center
                         ) {
                             AndroidView(
                                 factory = { ctx ->
-                                    PlayerView(ctx).apply {
+                                    (LayoutInflater.from(ctx).inflate(R.layout.texture_player_view, null) as PlayerView).apply {
                                         player = exoPlayer
                                         useController = true
                                         resizeMode = when (selectedCrop) {
@@ -2010,7 +2731,7 @@ fun VideoEditorScreen(
             Spacer(modifier = Modifier.height(2.dp))
 
             // Master Timeline Scrubber with Playhead & Keyframe Diamond Markers
-            if (videoUri != null) {
+            if (activeVideoUri != null) {
                 GlassCard(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -2250,105 +2971,105 @@ fun VideoEditorScreen(
                                             }
                                         }
                                     }
+                                }
+                            }
+                        }
 
-                                    // Dedicated CC Subtitles Timeline Track
-                                    if (captions.isNotEmpty() && showCaptions) {
-                                        Spacer(modifier = Modifier.height(4.dp))
+                        // Dedicated CC Subtitles Timeline Track (independent of keyframes)
+                        if (captions.isNotEmpty() && showCaptions && videoDurationMs > 0) {
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(14.dp)
+                                    .clip(RoundedCornerShape(4.dp))
+                                    .background(CharcoalSurfaceVariant.copy(alpha = 0.6f))
+                            ) {
+                                captions.forEach { cap ->
+                                    val startFraction = (cap.startMs.toFloat() / videoDurationMs.toFloat()).coerceIn(0f, 1f)
+                                    val endFraction = (cap.endMs.toFloat() / videoDurationMs.toFloat()).coerceIn(0f, 1f)
+                                    val widthFraction = (endFraction - startFraction).coerceAtLeast(0.02f)
+                                    val isCurrentCap = currentPlayheadMs in cap.startMs..cap.endMs
+
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(14.dp)
+                                    ) {
                                         Box(
                                             modifier = Modifier
-                                                .fillMaxWidth()
+                                                .fillMaxWidth(startFraction + widthFraction)
                                                 .height(14.dp)
-                                                .clip(RoundedCornerShape(4.dp))
-                                                .background(CharcoalSurfaceVariant.copy(alpha = 0.6f))
                                         ) {
-                                            captions.forEach { cap ->
-                                                val startFraction = (cap.startMs.toFloat() / videoDurationMs.toFloat()).coerceIn(0f, 1f)
-                                                val endFraction = (cap.endMs.toFloat() / videoDurationMs.toFloat()).coerceIn(0f, 1f)
-                                                val widthFraction = (endFraction - startFraction).coerceAtLeast(0.02f)
-                                                val isCurrentCap = currentPlayheadMs in cap.startMs..cap.endMs
-
-                                                Box(
-                                                    modifier = Modifier
-                                                        .fillMaxWidth()
-                                                        .height(14.dp)
-                                                ) {
-                                                    Box(
-                                                        modifier = Modifier
-                                                            .fillMaxWidth(startFraction + widthFraction)
-                                                            .height(14.dp)
-                                                    ) {
-                                                        Box(
-                                                            modifier = Modifier
-                                                                .align(Alignment.CenterEnd)
-                                                                .fillMaxWidth(if (startFraction + widthFraction > 0f) widthFraction / (startFraction + widthFraction) else 1f)
-                                                                .height(14.dp)
-                                                                .clip(RoundedCornerShape(3.dp))
-                                                                .background(
-                                                                    if (isCurrentCap) cyanAccent
-                                                                    else cyanAccent.copy(alpha = 0.45f)
-                                                                )
-                                                                .clickable {
-                                                                    exoPlayer.seekTo(cap.startMs)
-                                                                    currentPlayheadMs = cap.startMs
-                                                                }
-                                                        )
+                                            Box(
+                                                modifier = Modifier
+                                                    .align(Alignment.CenterEnd)
+                                                    .fillMaxWidth(if (startFraction + widthFraction > 0f) widthFraction / (startFraction + widthFraction) else 1f)
+                                                    .height(14.dp)
+                                                    .clip(RoundedCornerShape(3.dp))
+                                                    .background(
+                                                        if (isCurrentCap) cyanAccent
+                                                        else cyanAccent.copy(alpha = 0.45f)
+                                                    )
+                                                    .clickable {
+                                                        exoPlayer.seekTo(cap.startMs)
+                                                        currentPlayheadMs = cap.startMs
                                                     }
-                                                }
-                                            }
+                                            )
                                         }
                                     }
+                                }
+                            }
+                        }
 
-                                    // Dedicated Sketchware Drawing Timeline Track (Pink 3-sec bars)
-                                    if (videoSketches.isNotEmpty()) {
-                                        Spacer(modifier = Modifier.height(4.dp))
+                        // Dedicated Sketchware Drawing Timeline Track (Pink 3-sec bars, independent of keyframes)
+                        if (videoSketches.isNotEmpty() && videoDurationMs > 0) {
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(14.dp)
+                                    .clip(RoundedCornerShape(4.dp))
+                                    .background(CharcoalSurfaceVariant.copy(alpha = 0.6f))
+                            ) {
+                                videoSketches.forEachIndexed { index, sketch ->
+                                    val startFraction = (sketch.startTimeMs.toFloat() / videoDurationMs.toFloat()).coerceIn(0f, 1f)
+                                    val endFraction = ((sketch.startTimeMs + sketch.durationMs).toFloat() / videoDurationMs.toFloat()).coerceIn(0f, 1f)
+                                    val widthFraction = (endFraction - startFraction).coerceAtLeast(0.03f)
+                                    val isCurrentSketch = currentPlayheadMs in sketch.startTimeMs..(sketch.startTimeMs + sketch.durationMs)
+
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(14.dp)
+                                    ) {
                                         Box(
                                             modifier = Modifier
-                                                .fillMaxWidth()
+                                                .fillMaxWidth((startFraction + widthFraction).coerceIn(0.01f, 1f))
                                                 .height(14.dp)
-                                                .clip(RoundedCornerShape(4.dp))
-                                                .background(CharcoalSurfaceVariant.copy(alpha = 0.6f))
                                         ) {
-                                            videoSketches.forEachIndexed { index, sketch ->
-                                                val startFraction = (sketch.startTimeMs.toFloat() / videoDurationMs.toFloat()).coerceIn(0f, 1f)
-                                                val endFraction = ((sketch.startTimeMs + sketch.durationMs).toFloat() / videoDurationMs.toFloat()).coerceIn(0f, 1f)
-                                                val widthFraction = (endFraction - startFraction).coerceAtLeast(0.03f)
-                                                val isCurrentSketch = currentPlayheadMs in sketch.startTimeMs..(sketch.startTimeMs + sketch.durationMs)
-
-                                                Box(
-                                                    modifier = Modifier
-                                                        .fillMaxWidth()
-                                                        .height(14.dp)
-                                                ) {
-                                                    Box(
-                                                        modifier = Modifier
-                                                            .fillMaxWidth((startFraction + widthFraction).coerceIn(0.01f, 1f))
-                                                            .height(14.dp)
-                                                    ) {
-                                                        Box(
-                                                            modifier = Modifier
-                                                                .align(Alignment.CenterEnd)
-                                                                .fillMaxWidth(if (startFraction + widthFraction > 0f) (widthFraction / (startFraction + widthFraction)).coerceIn(0.01f, 1f) else 1f)
-                                                                .height(14.dp)
-                                                                .clip(RoundedCornerShape(3.dp))
-                                                                .background(
-                                                                    if (isCurrentSketch) RadiantPink
-                                                                    else RadiantPink.copy(alpha = 0.55f)
-                                                                )
-                                                                .clickable {
-                                                                    exoPlayer.seekTo(sketch.startTimeMs)
-                                                                    currentPlayheadMs = sketch.startTimeMs
-                                                                },
-                                                            contentAlignment = Alignment.Center
-                                                        ) {
-                                                            Text(
-                                                                text = "✏️ 3s",
-                                                                color = Color.White,
-                                                                fontSize = 8.sp,
-                                                                fontWeight = FontWeight.Bold
-                                                            )
-                                                        }
-                                                    }
-                                                }
+                                            Box(
+                                                modifier = Modifier
+                                                    .align(Alignment.CenterEnd)
+                                                    .fillMaxWidth(if (startFraction + widthFraction > 0f) (widthFraction / (startFraction + widthFraction)).coerceIn(0.01f, 1f) else 1f)
+                                                    .height(14.dp)
+                                                    .clip(RoundedCornerShape(3.dp))
+                                                    .background(
+                                                        if (isCurrentSketch) RadiantPink
+                                                        else RadiantPink.copy(alpha = 0.55f)
+                                                    )
+                                                    .clickable {
+                                                        exoPlayer.seekTo(sketch.startTimeMs)
+                                                        currentPlayheadMs = sketch.startTimeMs
+                                                    },
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                Text(
+                                                    text = "✏️ 3s",
+                                                    color = Color.White,
+                                                    fontSize = 8.sp,
+                                                    fontWeight = FontWeight.Bold
+                                                )
                                             }
                                         }
                                     }
@@ -3938,7 +4659,7 @@ fun VideoEditorScreen(
                                 // 1-Click Cutout Button (MediaPipe / ML Kit Selfie Segmentation)
                                 Button(
                                     onClick = {
-                                        if (videoUri != null) {
+                                        if (activeVideoUri != null) {
                                             isCutoutProcessing = true
                                             cutoutProgressMsg = "Processing MediaPipe & ML Kit Selfie Segmentation..."
                                             coroutineScope.launch {
@@ -4138,7 +4859,7 @@ fun VideoEditorScreen(
                                                 fontSize = 11.sp
                                             )
                                             Button(
-                                                onClick = { bgImagePickerLauncher.launch("image/*") },
+                                                onClick = { bgImagePickerLauncher.launch(arrayOf("image/*")) },
                                                 colors = ButtonDefaults.buttonColors(containerColor = emeraldGreen.copy(alpha = 0.3f), contentColor = emeraldGreen),
                                                 shape = RoundedCornerShape(10.dp),
                                                 contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 10.dp, vertical = 4.dp),
@@ -5357,7 +6078,7 @@ fun VideoEditorScreen(
                                         .background(CharcoalSurface)
                                         .border(1.dp, if (musicUri != null) musicGreen else GlassBorder, RoundedCornerShape(14.dp))
                                         .clickable {
-                                            audioPickerLauncher.launch("audio/*")
+                                            audioPickerLauncher.launch(arrayOf("audio/*"))
                                         }
                                         .padding(12.dp),
                                     contentAlignment = Alignment.Center
@@ -5395,7 +6116,7 @@ fun VideoEditorScreen(
                                         }
 
                                         Button(
-                                            onClick = { audioPickerLauncher.launch("audio/*") },
+                                            onClick = { audioPickerLauncher.launch(arrayOf("audio/*")) },
                                             colors = ButtonDefaults.buttonColors(
                                                 containerColor = if (musicUri != null) CharcoalSurfaceVariant else musicGreen,
                                                 contentColor = if (musicUri != null) musicGreen else Color.Black
@@ -5507,7 +6228,11 @@ fun VideoEditorScreen(
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Text(
-                                        text = "1s Audio Fade In & Out active",
+                                        text = if (audioFadeInSec > 0f || audioFadeOutSec > 0f) {
+                                            "Fade In: ${String.format(Locale.getDefault(), "%.1fs", audioFadeInSec)} • Out: ${String.format(Locale.getDefault(), "%.1fs", audioFadeOutSec)}"
+                                        } else {
+                                            "Audio Fade: Off (applied in export when set)"
+                                        },
                                         color = TextMuted,
                                         fontSize = 11.sp,
                                         fontWeight = FontWeight.Medium
@@ -5688,13 +6413,13 @@ fun VideoEditorScreen(
 
                                 Spacer(modifier = Modifier.height(14.dp))
 
-                                // Bitrate target selection
+                                // Bitrate target selection (honestly marked as estimate-only)
                                 Text(
-                                    text = "TARGET BITRATE (PRO MASTERING)",
+                                    text = "TARGET BITRATE (ESTIMATE ONLY — MEDIA3 AUTO)",
                                     color = TextMuted,
                                     fontSize = 9.sp,
                                     fontWeight = FontWeight.ExtraBold,
-                                    letterSpacing = 0.5.sp,
+                                    letterSpacing = 0.4.sp,
                                     modifier = Modifier.padding(bottom = 6.dp)
                                 )
 
@@ -5744,13 +6469,13 @@ fun VideoEditorScreen(
 
                                  Spacer(modifier = Modifier.height(14.dp))
 
-                                 // Color Grading Space selector
+                                 // Color Grading Space selector (honestly marked)
                                  Text(
-                                     text = "COLOR SPACE & GRADIENT PIPELINE",
+                                     text = "COLOR SPACE (NOT APPLIED — MEDIA3 DEFAULT)",
                                      color = TextMuted,
                                      fontSize = 9.sp,
                                      fontWeight = FontWeight.ExtraBold,
-                                     letterSpacing = 0.5.sp,
+                                     letterSpacing = 0.4.sp,
                                      modifier = Modifier.padding(bottom = 6.dp)
                                  )
 
@@ -5800,13 +6525,13 @@ fun VideoEditorScreen(
 
                                  Spacer(modifier = Modifier.height(14.dp))
 
-                                 // Encoder selection
+                                 // Encoder selection (honestly marked)
                                  Text(
-                                     text = "ENCODING ENGINE",
+                                     text = "CODEC (DEFAULT MP4 H.264/AAC USED ON EXPORT)",
                                      color = TextMuted,
                                      fontSize = 9.sp,
                                      fontWeight = FontWeight.ExtraBold,
-                                     letterSpacing = 0.5.sp,
+                                     letterSpacing = 0.4.sp,
                                      modifier = Modifier.padding(bottom = 6.dp)
                                  )
 
@@ -5875,7 +6600,7 @@ fun VideoEditorScreen(
                                                  fontSize = 12.sp
                                              )
                                              Text(
-                                                 text = "MP4 (${selectedEncoder.substringBefore(" ")})",
+                                                 text = "MP4 (Media3 default codec)",
                                                  color = TextPrimary,
                                                  fontSize = 12.sp,
                                                  fontWeight = FontWeight.SemiBold
@@ -5887,14 +6612,14 @@ fun VideoEditorScreen(
                                              horizontalArrangement = Arrangement.SpaceBetween
                                          ) {
                                              Text(
-                                                 text = "Color Grading:",
+                                                 text = "Color Space:",
                                                  color = TextSecondary,
                                                  fontSize = 12.sp
                                              )
                                              Text(
-                                                 text = selectedColorGrading,
+                                                 text = "Source / Default (HDR off)",
                                                  color = goldAccent,
-                                                 fontSize = 12.sp,
+                                                 fontSize = 11.sp,
                                                  fontWeight = FontWeight.Bold
                                              )
                                          }
@@ -5904,12 +6629,12 @@ fun VideoEditorScreen(
                                              horizontalArrangement = Arrangement.SpaceBetween
                                          ) {
                                              Text(
-                                                 text = "Bitrate Target:",
+                                                 text = "Bitrate Mode:",
                                                  color = TextSecondary,
                                                  fontSize = 12.sp
                                              )
                                              Text(
-                                                 text = selectedBitrate,
+                                                 text = "Media3 Auto",
                                                  color = orangeAccent,
                                                  fontSize = 12.sp,
                                                  fontWeight = FontWeight.Bold
@@ -5978,9 +6703,9 @@ fun VideoEditorScreen(
                                                     fontSize = 12.sp
                                                 )
                                                 Text(
-                                                    text = "$selectedTransition (${String.format(Locale.getDefault(), "%.1fs", transitionDurationSec)})",
+                                                    text = "$selectedTransition (static style only)",
                                                     color = purpleAccent,
-                                                    fontSize = 12.sp,
+                                                    fontSize = 11.sp,
                                                     fontWeight = FontWeight.Bold
                                                 )
                                             }
@@ -6046,7 +6771,7 @@ fun VideoEditorScreen(
                             onStyleChange = { captionStyle = it },
                             showCaptions = showCaptions,
                             onToggleShowCaptions = { showCaptions = it },
-                            videoUri = videoUri,
+                            videoUri = activeVideoUri,
                             videoDurationMs = videoDurationMs,
                             currentPlayheadMs = currentPlayheadMs,
                             onSeekTo = { seekMs ->
@@ -6336,61 +7061,13 @@ fun VideoEditorScreen(
             }
         }
 
-        // Export Progress Dialog Overlay with ProgressBar & percentage text
+        // Export Progress Dialog Overlay with real progress, status, and Cancel button
         if (isExporting) {
-            Dialog(onDismissRequest = { /* Prevent dismiss while exporting */ }) {
-                Surface(
-                    shape = RoundedCornerShape(24.dp),
-                    color = CharcoalSurface,
-                    border = androidx.compose.foundation.BorderStroke(1.dp, GlassBorder),
-                    modifier = Modifier.fillMaxWidth(0.9f)
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(24.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.Center
-                    ) {
-                        CircularProgressIndicator(
-                            progress = { exportProgressPercent / 100f },
-                            color = cyanAccent,
-                            trackColor = CharcoalSurfaceVariant,
-                            strokeWidth = 6.dp,
-                            modifier = Modifier.size(68.dp)
-                        )
-
-                        Spacer(modifier = Modifier.height(20.dp))
-
-                        Text(
-                            text = "Final Exporting... $exportProgressPercent%",
-                            color = TextPrimary,
-                            fontSize = 17.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-
-                        Spacer(modifier = Modifier.height(8.dp))
-
-                        Text(
-                            text = "Encoding video & cropping aspect ratio...",
-                            color = TextSecondary,
-                            fontSize = 12.sp
-                        )
-
-                        Spacer(modifier = Modifier.height(16.dp))
-
-                        LinearProgressIndicator(
-                            progress = { exportProgressPercent / 100f },
-                            color = cyanAccent,
-                            trackColor = CharcoalSurfaceVariant,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(6.dp)
-                                .clip(RoundedCornerShape(3.dp))
-                        )
-                    }
-                }
-            }
+            VideoExportProgressDialog(
+                progressPercent = exportProgressPercent,
+                statusMessage = exportStatusMessage,
+                onCancel = { cancelActiveExport() }
+            )
         }
 
         // Success Dialog with Open in Gallery & Share Actions
@@ -6435,7 +7112,7 @@ fun VideoEditorScreen(
                         Spacer(modifier = Modifier.height(6.dp))
 
                         Text(
-                            text = "Saved directly to Gallery (Movies/VisionCutAI) 🎬",
+                            text = "Saved directly to Gallery (Movies/StoryForge/) 🎬",
                             color = cyanAccent,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Bold
@@ -6584,42 +7261,39 @@ fun VideoEditorScreen(
                         showSaveProjectDialog = false
                         coroutineScope.launch {
                             val currentPos = exoPlayer.currentPosition
-                            val proj = com.example.domain.model.VisionCutProjectData(
-                                id = initialProjectData?.id ?: "vcp_${System.currentTimeMillis()}",
-                                name = saveProjectNameInput.ifBlank { "VisionCut_Project" },
-                                createdTimeMs = initialProjectData?.createdTimeMs ?: System.currentTimeMillis(),
-                                lastModifiedMs = System.currentTimeMillis(),
-                                videoUri = videoUri?.toString() ?: "",
-                                videoDurationMs = videoDurationMs,
-                                playheadPositionMs = currentPos,
-                                cuts = listOf(com.example.domain.model.ProjectCutItem("c1", (startTimeSec * 1000).toLong(), (endTimeSec * 1000).toLong())),
-                                crop = com.example.domain.model.ProjectCropConfig(ratio = selectedCrop, rectWidth = cropScale),
-                                speed = selectedSpeed,
-                                filters = com.example.domain.model.ProjectFilterConfig(filterName = selectedFilter),
-                                text = if (overlayText.isNotBlank()) listOf(com.example.domain.model.ProjectTextOverlay("t1", overlayText, 0L, videoDurationMs, fontName = overlayFontSize, colorHex = String.format("#%06X", (0xFFFFFF and overlayColor.toArgb())))) else emptyList(),
-                                keyframes = keyframes.map { com.example.domain.model.ProjectKeyframeItem(it.timeMs, it.scale, it.rotation, it.x, it.y) },
-                                captions = captions.map { com.example.domain.model.ProjectCaptionItem(it.id, it.startMs, it.endMs, it.text, it.words.map { w -> com.example.domain.model.ProjectCaptionWord(w.word, w.startMs, w.endMs) }) },
-                                music = if (musicTitle.isNotBlank()) listOf(com.example.domain.model.ProjectMusicTrack("m1", musicTitle, musicUri?.toString() ?: "", volume = musicVolume / 100f)) else emptyList(),
-                                bgRemover = com.example.domain.model.ProjectBgRemoverConfig(
-                                    enabled = bgRemoverConfig.enabled,
-                                    mode = bgRemoverConfig.mode,
-                                    colorHex = bgRemoverConfig.colorHex,
-                                    featherAmount = bgRemoverConfig.featherAmount,
-                                    blurAmount = bgRemoverConfig.blurAmount,
-                                    isHighQuality = bgRemoverConfig.isHighQuality,
-                                    replaceBgUri = bgRemoverConfig.replaceBgUri?.toString() ?: ""
-                                )
-                            )
-                            val savedFile = com.example.engine.ProjectFileManager.saveProject(context, proj)
-                            hasUserSavedProject = true
-                            Toast.makeText(context, "Project Saved (${savedFile.name})", Toast.LENGTH_SHORT).show()
-                            
-                            // Offer immediate share option
-                            try {
-                                com.example.engine.ProjectFileManager.shareProjectFile(context, proj)
-                            } catch (_: Exception) {}
+                            val proj = buildProjectDataSnapshot(
+                                projectNameOverride = saveProjectNameInput.ifBlank { "VisionCut_Project" },
+                                playheadMsOverride = currentPos
+                            ).copy(lastModifiedMs = System.currentTimeMillis())
+
+                            when (val saveRes = repository.saveVcpProject(proj, syncToRoom = true)) {
+                                is RepositoryResult.Success -> {
+                                    val savedProj = saveRes.data
+                                    editorProjectId = savedProj.id
+                                    activeProjectData = savedProj
+                                    baselineSavedTimestampMs = savedProj.lastModifiedMs
+                                    lastSavedComparableState = normalizeComparableState(captureAutosaveState(playheadMsOverride = 0L))
+                                    hasUserSavedProject = true
+                                    autosaveErrorMessage = null
+                                    Toast.makeText(context, "Project Saved (${File(savedProj.filePath).name})", Toast.LENGTH_SHORT).show()
+
+                                    // Offer immediate share option using the actual saved file path
+                                    try {
+                                        val shared = com.example.engine.ProjectFileManager.shareProjectFile(context, savedProj)
+                                        if (!shared) {
+                                            Toast.makeText(context, "Project saved, but file could not be shared", Toast.LENGTH_SHORT).show()
+                                        }
+                                    } catch (_: Exception) {
+                                        Toast.makeText(context, "Project saved, but sharing failed", Toast.LENGTH_SHORT).show()
+                                    }
+                                }
+                                is RepositoryResult.Error -> {
+                                    Toast.makeText(context, "Failed to save project: ${saveRes.message}", Toast.LENGTH_LONG).show()
+                                }
+                            }
                         }
                     },
+                    modifier = Modifier.testTag("video_confirm_save_vcp_button"),
                     colors = ButtonDefaults.buttonColors(containerColor = ElectricBlue)
                 ) {
                     Text("Save .vcp", color = TextPrimary)
@@ -6638,6 +7312,11 @@ fun VideoEditorScreen(
     if (showUnsavedChangesDialog) {
         androidx.compose.material3.AlertDialog(
             onDismissRequest = { showUnsavedChangesDialog = false },
+            properties = DialogProperties(usePlatformDefaultWidth = false),
+            modifier = Modifier
+                .widthIn(max = 420.dp)
+                .padding(horizontal = 24.dp)
+                .testTag("video_unsaved_changes_dialog"),
             title = {
                 Text(
                     text = "Save changes?",
@@ -6657,7 +7336,7 @@ fun VideoEditorScreen(
                 Button(
                     onClick = {
                         showUnsavedChangesDialog = false
-                        saveProjectNameInput = initialProjectData?.name ?: fileName.substringBeforeLast(".")
+                        saveProjectNameInput = activeProjectData?.name ?: activeFileName.substringBeforeLast(".")
                         showSaveProjectDialog = true
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = ElectricBlue)
@@ -6670,7 +7349,13 @@ fun VideoEditorScreen(
                     OutlinedButton(
                         onClick = {
                             showUnsavedChangesDialog = false
-                            onNavigateBack()
+                            val currentId = editorProjectId
+                            coroutineScope.launch {
+                                repository.discardAutoDraft(
+                                    VisionCutRepository.autosaveDraftRowId(AutosaveEditorType.VIDEO_EDITOR, currentId)
+                                )
+                                onNavigateBack()
+                            }
                         }
                     ) {
                         Text("Don't Save", color = RadiantPink)
@@ -6685,21 +7370,27 @@ fun VideoEditorScreen(
         )
     }
 
-    // Video File Missing Dialog
-    if (showMissingVideoDialog) {
+    // Crash Recovery Dialog (Video Editor)
+    val pendingRecovery = recoverableDraft
+    if (pendingRecovery != null) {
         androidx.compose.material3.AlertDialog(
-            onDismissRequest = { /* Force action */ },
+            onDismissRequest = { /* Force explicit Restore or Discard */ },
+            properties = DialogProperties(usePlatformDefaultWidth = false),
+            modifier = Modifier
+                .widthIn(max = 420.dp)
+                .padding(horizontal = 24.dp)
+                .testTag("video_recovery_dialog"),
             title = {
                 Text(
-                    text = "Video file missing. Please select again",
-                    color = RadiantPink,
+                    text = "Recover Unsaved Video Edits?",
+                    color = cyanAccent,
                     fontSize = 17.sp,
                     fontWeight = FontWeight.Bold
                 )
             },
             text = {
                 Text(
-                    text = "The original video file referenced in this project could not be found or loaded from storage. Please select a video file or return home.",
+                    text = "An autosaved draft for \"${pendingRecovery.state.projectData.name.ifBlank { activeFileName }}\" was found from your previous session. Restore those edits or discard the draft?",
                     color = TextMuted,
                     fontSize = 13.sp
                 )
@@ -6707,15 +7398,223 @@ fun VideoEditorScreen(
             confirmButton = {
                 Button(
                     onClick = {
-                        showMissingVideoDialog = false
-                        onNavigateBack()
+                        applyAutosaveState(pendingRecovery.state)
+                        recoverableDraft = null
+                        Toast.makeText(context, "Recovered unsaved video edits", Toast.LENGTH_SHORT).show()
                     },
-                    colors = ButtonDefaults.buttonColors(containerColor = ElectricBlue)
+                    modifier = Modifier.testTag("video_restore_draft_button"),
+                    colors = ButtonDefaults.buttonColors(containerColor = cyanAccent)
                 ) {
-                    Text("Select Video / Back", color = TextPrimary)
+                    Text("Restore", color = Color.Black, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                OutlinedButton(
+                    onClick = { showDiscardDraftConfirm = true },
+                    modifier = Modifier.testTag("video_discard_draft_button")
+                ) {
+                    Text("Discard", color = RadiantPink)
                 }
             },
             containerColor = CharcoalSurface
         )
+    }
+
+    if (showDiscardDraftConfirm && pendingRecovery != null) {
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { showDiscardDraftConfirm = false },
+            properties = DialogProperties(usePlatformDefaultWidth = false),
+            modifier = Modifier
+                .widthIn(max = 400.dp)
+                .padding(horizontal = 24.dp)
+                .testTag("video_discard_confirm_dialog"),
+            title = {
+                Text("Discard Recovery Draft?", color = RadiantPink, fontSize = 17.sp, fontWeight = FontWeight.Bold)
+            },
+            text = {
+                Text(
+                    text = "Discarding removes only the temporary autosave draft. Your last saved .vcp project remains untouched.",
+                    color = TextMuted,
+                    fontSize = 13.sp
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val rowId = pendingRecovery.draftRowId
+                        showDiscardDraftConfirm = false
+                        recoverableDraft = null
+                        coroutineScope.launch {
+                            when (val res = repository.discardAutoDraft(rowId)) {
+                                is RepositoryResult.Error -> autosaveErrorMessage = res.message
+                                is RepositoryResult.Success -> autosaveErrorMessage = null
+                            }
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = RadiantPink)
+                ) {
+                    Text("Confirm Discard", color = Color.White, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                OutlinedButton(onClick = { showDiscardDraftConfirm = false }) {
+                    Text("Keep Draft", color = TextMuted)
+                }
+            },
+            containerColor = CharcoalSurface
+        )
+    }
+
+    if (exportErrorMessage != null) {
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { exportErrorMessage = null },
+            properties = DialogProperties(usePlatformDefaultWidth = false),
+            modifier = Modifier
+                .widthIn(max = 400.dp)
+                .padding(horizontal = 24.dp)
+                .testTag("video_export_error_dialog"),
+            title = {
+                Text("Export Failed", color = RadiantPink, fontSize = 17.sp, fontWeight = FontWeight.Bold)
+            },
+            text = {
+                Text(exportErrorMessage ?: "Export could not be completed.", color = TextMuted, fontSize = 13.sp)
+            },
+            confirmButton = {
+                Button(
+                    onClick = { exportErrorMessage = null },
+                    colors = ButtonDefaults.buttonColors(containerColor = ElectricBlue)
+                ) {
+                    Text("OK", color = TextPrimary)
+                }
+            },
+            containerColor = CharcoalSurface
+        )
+    }
+
+    // Video File Missing Dialog with real Relink picker
+    if (showMissingVideoDialog) {
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { /* Force explicit relink or exit action */ },
+            title = {
+                Text(
+                    text = "Video file missing or inaccessible",
+                    color = RadiantPink,
+                    fontSize = 17.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Text(
+                    text = missingVideoReason,
+                    color = TextMuted,
+                    fontSize = 13.sp
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        relinkVideoLauncher.launch(arrayOf("video/*"))
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = ElectricBlue)
+                ) {
+                    Text("Relink Video", color = TextPrimary)
+                }
+            },
+            dismissButton = {
+                OutlinedButton(
+                    onClick = {
+                        showMissingVideoDialog = false
+                        onNavigateBack()
+                    }
+                ) {
+                    Text("Back", color = TextMuted)
+                }
+            },
+            containerColor = CharcoalSurface
+        )
+    }
+}
+
+@Composable
+internal fun VideoExportProgressDialog(
+    progressPercent: Int,
+    statusMessage: String,
+    onCancel: () -> Unit
+) {
+    val accentCyan = Color(0xFF00E5FF)
+    Dialog(onDismissRequest = onCancel) {
+        Surface(
+            shape = RoundedCornerShape(24.dp),
+            color = CharcoalSurface,
+            border = androidx.compose.foundation.BorderStroke(1.dp, GlassBorder),
+            modifier = Modifier
+                .fillMaxWidth(0.9f)
+                .testTag("export_progress_dialog")
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(24.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center
+            ) {
+                CircularProgressIndicator(
+                    progress = { (progressPercent / 100f).coerceIn(0f, 1f) },
+                    color = accentCyan,
+                    trackColor = CharcoalSurfaceVariant,
+                    strokeWidth = 6.dp,
+                    modifier = Modifier.size(68.dp)
+                )
+
+                Spacer(modifier = Modifier.height(20.dp))
+
+                Text(
+                    text = "Exporting Edited Video... $progressPercent%",
+                    color = TextPrimary,
+                    fontSize = 17.sp,
+                    fontWeight = FontWeight.Bold
+                )
+
+                Spacer(modifier = Modifier.height(8.dp))
+
+                Text(
+                    text = statusMessage,
+                    color = TextSecondary,
+                    fontSize = 12.sp,
+                    textAlign = TextAlign.Center
+                )
+
+                Spacer(modifier = Modifier.height(16.dp))
+
+                LinearProgressIndicator(
+                    progress = { (progressPercent / 100f).coerceIn(0f, 1f) },
+                    color = accentCyan,
+                    trackColor = CharcoalSurfaceVariant,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(6.dp)
+                        .clip(RoundedCornerShape(3.dp))
+                )
+
+                Spacer(modifier = Modifier.height(20.dp))
+
+                OutlinedButton(
+                    onClick = onCancel,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .testTag("cancel_export_button"),
+                    shape = RoundedCornerShape(12.dp),
+                    border = androidx.compose.foundation.BorderStroke(1.dp, RadiantPink)
+                ) {
+                    Text(
+                        text = "Cancel Export",
+                        color = RadiantPink,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+        }
     }
 }

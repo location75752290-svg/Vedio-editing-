@@ -118,13 +118,14 @@ fun BasicEffectsTool(
 
     Surface(
         modifier = modifier
-            .fillMaxSize()
+            .fillMaxWidth()
             .testTag("basic_effects_tool"),
         color = CharcoalSurface
     ) {
         Column(
             modifier = Modifier
-                .fillMaxSize()
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 12.dp, vertical = 6.dp)
         ) {
             // Header Bar
@@ -249,7 +250,7 @@ fun BasicEffectsTool(
             LazyRow(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(1f),
+                    .height(112.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -403,7 +404,7 @@ private fun ActiveEffectControlPanel(
                     value = instance.intensity,
                     onValueChange = { onUpdateInstance(instance.copy(intensity = it)) },
                     valueRange = 0.0f..1.0f,
-                    modifier = Modifier.weight(1f).height(18.dp),
+                    modifier = Modifier.weight(1f).height(28.dp),
                     colors = SliderDefaults.colors(thumbColor = ElectricBlue, activeTrackColor = ElectricBlue)
                 )
 
@@ -412,7 +413,7 @@ private fun ActiveEffectControlPanel(
                     value = instance.opacity,
                     onValueChange = { onUpdateInstance(instance.copy(opacity = it)) },
                     valueRange = 0.0f..1.0f,
-                    modifier = Modifier.weight(1f).height(18.dp),
+                    modifier = Modifier.weight(1f).height(28.dp),
                     colors = SliderDefaults.colors(thumbColor = CyanGlow, activeTrackColor = CyanGlow)
                 )
             }
@@ -429,7 +430,7 @@ private fun ActiveEffectControlPanel(
                         value = instance.speed,
                         onValueChange = { onUpdateInstance(instance.copy(speed = it)) },
                         valueRange = 0.2f..2.5f,
-                        modifier = Modifier.weight(1f).height(18.dp),
+                        modifier = Modifier.weight(1f).height(28.dp),
                         colors = SliderDefaults.colors(thumbColor = RadiantPink, activeTrackColor = RadiantPink)
                     )
                 }
@@ -473,7 +474,7 @@ private fun EffectCard(
     Card(
         modifier = Modifier
             .width(104.dp)
-            .fillMaxHeight()
+            .height(104.dp)
             .clip(RoundedCornerShape(8.dp))
             .border(
                 width = if (isSelected) 2.dp else if (isApplied) 1.5.dp else 1.dp,

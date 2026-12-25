@@ -134,7 +134,33 @@ object VideoSketchEngine {
     )
 
     /**
+     * Computes a compact cache key representing active sketches and quantized fade alpha at [currentMs].
+     * Returns null when no sketch is active so callers reuse the shared 1x1 empty bitmap.
+     */
+    fun sketchCacheKey(
+        sketches: List<VideoSketchItem>,
+        currentMs: Long,
+        width: Int,
+        height: Int
+    ): Any? {
+        val active = sketches.filter { it.isActiveAt(currentMs) }
+        if (active.isEmpty()) return null
+        val tokens = active.map { sketch ->
+            val elapsed = currentMs - sketch.startTimeMs
+            val remaining = sketch.endTimeMs - currentMs
+            val alphaMultiplier = when {
+                elapsed < 250L -> (elapsed / 250f).coerceIn(0.1f, 1.0f)
+                remaining < 250L -> (remaining / 250f).coerceIn(0.1f, 1.0f)
+                else -> 1.0f
+            }
+            Triple(sketch.id, sketch.strokes.size, (alphaMultiplier * 20f).toInt())
+        }
+        return Triple(tokens, width, height)
+    }
+
+    /**
      * Renders all active sketches at [currentMs] onto a Bitmap for Media3 video export pipeline.
+     * Reuses a tiny 1x1 transparent bitmap on inactive frames.
      */
     fun renderSketchBitmap(
         sketches: List<VideoSketchItem>,
@@ -142,13 +168,15 @@ object VideoSketchEngine {
         width: Int = 1080,
         height: Int = 1920
     ): Bitmap {
-        val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(bitmap)
-
         val activeSketches = sketches.filter { it.isActiveAt(currentMs) }
         if (activeSketches.isEmpty()) {
-            return bitmap
+            return EmptyOverlayBitmapHolder.get()
         }
+
+        val safeWidth = width.coerceAtLeast(2)
+        val safeHeight = height.coerceAtLeast(2)
+        val bitmap = Bitmap.createBitmap(safeWidth, safeHeight, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bitmap)
 
         for (sketch in activeSketches) {
             val elapsed = currentMs - sketch.startTimeMs
@@ -163,7 +191,7 @@ object VideoSketchEngine {
 
             for (stroke in sketch.strokes) {
                 if (stroke.points.size < 2) continue
-                drawStrokeOnCanvas(canvas, stroke, width, height, alphaMultiplier)
+                drawStrokeOnCanvas(canvas, stroke, safeWidth, safeHeight, alphaMultiplier)
             }
         }
 
@@ -177,7 +205,8 @@ object VideoSketchEngine {
         height: Int,
         alphaMultiplier: Float
     ) {
-        val density = width / 360f
+        val shortEdge = minOf(width, height)
+        val density = (shortEdge / 360f).coerceIn(0.5f, 6f)
         val baseWidthPx = stroke.strokeWidthDp * density
 
         val path = Path()
@@ -197,11 +226,12 @@ object VideoSketchEngine {
         val baseColor = stroke.color
         val alphaInt = (baseColor.alpha * alphaMultiplier * 255).toInt().coerceIn(0, 255)
 
+        val cornerRadius = (16f * (shortEdge / 1080f)).coerceIn(2f, 32f)
         val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
             strokeCap = Paint.Cap.ROUND
             strokeJoin = Paint.Join.ROUND
-            pathEffect = CornerPathEffect(16f)
+            pathEffect = CornerPathEffect(cornerRadius)
         }
 
         when (stroke.brushType) {

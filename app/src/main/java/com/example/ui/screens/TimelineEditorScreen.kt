@@ -84,24 +84,66 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Crop
 import androidx.compose.material.icons.filled.RotateRight
 import androidx.compose.material.icons.filled.Movie
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.window.DialogProperties
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import android.content.Intent
 import android.net.Uri
 import android.widget.Toast
+import com.example.domain.model.AutosaveEditorType
 import com.example.domain.model.ExportRecord
+import com.example.domain.model.RecoverableTimelineDraft
+import com.example.domain.model.SerializableTimelineClip
 import com.example.domain.model.SharePlatform
-import com.example.engine.MediaCodecVideoExporter
+import com.example.domain.model.TimelineEditorAutosaveState
+import com.example.domain.repository.RepositoryResult
+import com.example.engine.buildVideoShareIntent
+import com.example.engine.resolveShareableExportUri
+import com.example.engine.validateTimelineExportClips
+import com.example.engine.TimelineExportClipSpec
+import com.example.engine.VideoEditorExportCoordinator
+import com.example.engine.VideoEditorExportOutcome
+import com.example.engine.ExportRenderSession
+import com.example.engine.saveVideoToMediaStore
+import com.example.engine.sanitizeExportFileToken
+import androidx.media3.common.MediaItem as Media3MediaItem
+import androidx.media3.transformer.Composition as Media3Composition
+import androidx.media3.transformer.EditedMediaItem as Media3EditedMediaItem
+import androidx.media3.transformer.EditedMediaItemSequence as Media3EditedMediaItemSequence
+import androidx.media3.transformer.ExportException as Media3ExportException
+import androidx.media3.transformer.ExportResult as Media3ExportResult
+import androidx.media3.transformer.Transformer as Media3Transformer
+import android.net.Uri as AndroidUri
 import com.example.domain.repository.VisionCutRepository
+import java.io.File
+import java.util.UUID
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import androidx.compose.runtime.getValue
@@ -155,7 +197,8 @@ data class TimelineClip(
     val color: Color,
     val type: ClipType,
     val thumbnailRes: Int? = null,
-    val textContent: String? = null
+    val textContent: String? = null,
+    val mediaUri: String = ""
 )
 
 enum class ClipType {
@@ -194,27 +237,58 @@ enum class ActiveSubEditor {
 @Composable
 fun TimelineEditorScreen(
     onNavigateBack: () -> Unit,
+    initialProjectId: String? = null,
+    initialProjectTitle: String? = null,
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
+    val coroutineScope = rememberCoroutineScope()
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val repository = remember(context) { VisionCutRepository(context) }
+
+    val requestedProjectId = initialProjectId?.trim()?.takeIf { it.isNotEmpty() }
+    var activeProjectId by remember(requestedProjectId) {
+        mutableStateOf(requestedProjectId ?: "timeline_${UUID.randomUUID().toString().take(12)}")
+    }
+    var baselineSavedTimestampMs by remember(requestedProjectId) { mutableLongStateOf(0L) }
+
     // State
-    var projectTitle by remember { mutableStateOf("Cyberpunk Neo City Vlog") }
+    var projectTitle by remember(requestedProjectId, initialProjectTitle) {
+        mutableStateOf(
+            initialProjectTitle?.trim()?.takeIf { it.isNotEmpty() }
+                ?: if (requestedProjectId != null) "Untitled Project" else "Cyberpunk Neo City Vlog"
+        )
+    }
     var isPlaying by remember { mutableStateOf(false) }
-    var currentPlayheadSec by remember { mutableFloatStateOf(12.4f) }
-    val totalDurationSec = 60.0f
-    var zoomLevel by remember { mutableFloatStateOf(1.0f) } // 0.5x to 2.5x
-    var isMagneticSnapEnabled by remember { mutableStateOf(true) }
-    var isGridOverlayVisible by remember { mutableStateOf(false) }
+    var currentPlayheadSec by remember(requestedProjectId) { mutableFloatStateOf(if (requestedProjectId != null) 0f else 12.4f) }
+    var totalDurationSec by remember(requestedProjectId) { mutableFloatStateOf(60.0f) }
+    var zoomLevel by remember(requestedProjectId) { mutableFloatStateOf(1.0f) } // 0.5x to 2.5x
+    var isMagneticSnapEnabled by remember(requestedProjectId) { mutableStateOf(true) }
+    var isGridOverlayVisible by remember(requestedProjectId) { mutableStateOf(false) }
     var isFullscreenPreview by remember { mutableStateOf(false) }
-    var activeAspectRatio by remember { mutableStateOf("16:9") }
+    var activeAspectRatio by remember(requestedProjectId) { mutableStateOf("16:9") }
+    var trackOrder by remember(requestedProjectId) { mutableStateOf(TimelineEditorAutosaveState.DEFAULT_TRACK_ORDER) }
 
     // Selected Tool & Active Sub Editor
     var selectedCategory by remember { mutableStateOf(EditorToolCategory.EDIT) }
     var activeSubEditor by remember { mutableStateOf(ActiveSubEditor.NONE) }
-    var selectedClipId by remember { mutableStateOf<String?>("v1") }
+    var selectedClipId by remember(requestedProjectId) { mutableStateOf<String?>(if (requestedProjectId != null) null else "v1") }
+
+    // Recovery, Loading, Dirty, and Error States
+    var isProjectLoading by remember(requestedProjectId) { mutableStateOf(requestedProjectId != null) }
+    var isRecoveryCheckFinished by remember(requestedProjectId) { mutableStateOf(false) }
+    var allowAutoSave by remember(requestedProjectId) { mutableStateOf(requestedProjectId == null) }
+    var loadErrorMessage by remember(requestedProjectId) { mutableStateOf<String?>(null) }
+    var autosaveErrorMessage by remember(requestedProjectId) { mutableStateOf<String?>(null) }
+    var corruptDraftMessage by remember(requestedProjectId) { mutableStateOf<String?>(null) }
+    var corruptDraftRowId by remember(requestedProjectId) { mutableStateOf<String?>(null) }
+    var pendingRecoveryDraft by remember(requestedProjectId) { mutableStateOf<RecoverableTimelineDraft?>(null) }
+    var showDiscardDraftConfirm by remember { mutableStateOf(false) }
+    var showUnsavedExitDialog by remember { mutableStateOf(false) }
+    var showRenameDialog by remember { mutableStateOf(false) }
+    var renameInput by remember { mutableStateOf("") }
 
     // Export & Share Sheet State
-    val context = LocalContext.current
-    val coroutineScope = rememberCoroutineScope()
     var showExportSheet by remember { mutableStateOf(false) }
     var selectedPlatform by remember { mutableStateOf(SharePlatform.TIKTOK) }
     var exportResolution by remember { mutableStateOf("1080p Full HD") }
@@ -222,108 +296,222 @@ fun TimelineEditorScreen(
     var isExporting by remember { mutableStateOf(false) }
     var exportProgress by remember { mutableFloatStateOf(0f) }
     var exportStatusText by remember { mutableStateOf("") }
+    var exportErrorMessage by remember { mutableStateOf<String?>(null) }
     var lastExportedRecord by remember { mutableStateOf<ExportRecord?>(null) }
     var showShareSuccessDialog by remember { mutableStateOf(false) }
     val exportHistory = remember { mutableStateListOf<ExportRecord>() }
 
     fun triggerAndroidShareIntent(record: ExportRecord) {
-        val shareIntent = Intent(Intent.ACTION_SEND).apply {
-            type = "video/mp4"
-            putExtra(Intent.EXTRA_SUBJECT, record.title)
-            putExtra(Intent.EXTRA_TEXT, "Created with VisionCut AI Video Editor 🚀 #VisionCutAI #${record.platform.id}")
-            record.platform.packageName?.let { pkg ->
-                setPackage(pkg)
-            }
+        val shareUri = resolveShareableExportUri(record)
+        val shareIntent = buildVideoShareIntent(record, shareUri)
+        if (shareIntent == null) {
+            Toast.makeText(
+                context,
+                "Cannot share: exported video file URI is missing or unavailable.",
+                Toast.LENGTH_LONG
+            ).show()
+            return
         }
-        val chooserIntent = Intent.createChooser(shareIntent, "Share video to ${record.platform.title}")
+        val chooserIntent = Intent.createChooser(shareIntent, "Share video to ${record.platform.title}").apply {
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
         try {
             context.startActivity(chooserIntent)
         } catch (e: Exception) {
-            val fallbackIntent = Intent(Intent.ACTION_SEND).apply {
-                type = "video/mp4"
-                putExtra(Intent.EXTRA_TEXT, "Created with VisionCut AI")
-            }
-            context.startActivity(Intent.createChooser(fallbackIntent, "Share Video"))
+            val fallbackIntent = buildVideoShareIntent(record, shareUri, targetPackage = null) ?: return
+            context.startActivity(
+                Intent.createChooser(fallbackIntent, "Share Video").apply {
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+            )
         }
     }
 
+    // Clips across multiple tracks (declared below)
+    var timelineExportValidationRef: (() -> List<TimelineExportClipSpec>)? = null
+
     fun startBackgroundExport() {
+        val clipSpecs = timelineExportValidationRef?.invoke().orEmpty()
+        val validation = validateTimelineExportClips(clipSpecs, context)
+        if (!validation.isValid) {
+            isExporting = false
+            exportProgress = 0f
+            exportErrorMessage = validation.errorMessage
+            exportStatusText = validation.errorMessage ?: "Export blocked"
+            Toast.makeText(context, exportErrorMessage, Toast.LENGTH_LONG).show()
+            return
+        }
+
         isExporting = true
-        exportProgress = 0f
-        exportStatusText = "Initializing MediaCodec Hardware Engine..."
-        com.example.engine.RenderQueue.add(
-            com.example.engine.RenderJob(
-                title = "$exportResolution Export",
-                durationSeconds = totalDurationSec
-            )
-        )
-        val exporter = MediaCodecVideoExporter(context)
-        val repository = VisionCutRepository(context)
+        exportProgress = 0.05f
+        exportErrorMessage = null
+        exportStatusText = "Preparing Media3 timeline composition..."
+
+        val safeTitle = sanitizeExportFileToken(projectTitle, fallback = "StoryForge_Timeline")
+        val exportDir = File(context.cacheDir, "exports").apply { mkdirs() }
+        val tempOutputFile = File(exportDir, "TL_${safeTitle}_${System.currentTimeMillis()}.mp4")
+        val displayName = "StoryForge_${safeTitle}_${System.currentTimeMillis()}.mp4"
+
         coroutineScope.launch {
-            exporter.renderAndExportVideo(
-                projectTitle = projectTitle,
-                platform = selectedPlatform,
-                resolutionStr = exportResolution,
-                framerateStr = exportFramerate,
-                durationSeconds = totalDurationSec
-            ).collect { status ->
-                exportProgress = status.progress
-                exportStatusText = status.statusText
-                status.completedRecord?.let { record ->
-                    isExporting = false
+            val outcome = VideoEditorExportCoordinator.runValidatedExport(
+                tempOutputFile = tempOutputFile,
+                displayName = displayName,
+                startRender = { outputFile, callback ->
+                    val editedItems = validation.validClips.map { clip ->
+                        val mediaItem = Media3MediaItem.Builder()
+                            .setUri(AndroidUri.parse(clip.mediaUri))
+                            .build()
+                        Media3EditedMediaItem.Builder(mediaItem).build()
+                    }
+                    val sequence = Media3EditedMediaItemSequence(editedItems)
+                    val composition = Media3Composition.Builder(listOf(sequence)).build()
+                    val transformer = Media3Transformer.Builder(context)
+                        .addListener(object : Media3Transformer.Listener {
+                            override fun onCompleted(composition: Media3Composition, exportResult: Media3ExportResult) {
+                                callback.onCompleted()
+                            }
+
+                            override fun onError(
+                                composition: Media3Composition,
+                                exportResult: Media3ExportResult,
+                                exportException: Media3ExportException
+                            ) {
+                                callback.onError(
+                                    exportException.localizedMessage ?: "Media3 timeline render failed",
+                                    exportException
+                                )
+                            }
+                        })
+                        .build()
+                    transformer.start(composition, outputFile.absolutePath)
+                    object : ExportRenderSession {
+                        override fun cancel() {
+                            transformer.cancel()
+                        }
+                    }
+                },
+                saveToGallery = { renderedFile ->
+                    saveVideoToMediaStore(context, renderedFile, projectTitle)
+                },
+                onStageChanged = { pct, msg ->
+                    exportProgress = pct / 100f
+                    exportStatusText = msg
+                }
+            )
+
+            isExporting = false
+            when (outcome) {
+                is VideoEditorExportOutcome.Success -> {
+                    val record = ExportRecord(
+                        id = "exp_${System.currentTimeMillis()}",
+                        timestampMs = System.currentTimeMillis(),
+                        title = projectTitle,
+                        platform = selectedPlatform,
+                        resolution = "Source / Media3",
+                        framerate = "Source",
+                        durationSeconds = totalDurationSec,
+                        fileSizeMb = outcome.fileSizeBytes / (1024f * 1024f),
+                        fileUri = outcome.contentUri.toString()
+                    )
+                    exportProgress = 1f
+                    exportStatusText = "Saved to Movies/StoryForge/!"
                     exportHistory.add(0, record)
                     lastExportedRecord = record
                     repository.recordExport(record)
                     showShareSuccessDialog = true
-                    Toast.makeText(context, "Export Complete! Saved to Gallery.", Toast.LENGTH_LONG).show()
+                    Toast.makeText(context, "Export Complete! Saved to Movies/StoryForge/.", Toast.LENGTH_LONG).show()
+                }
+
+                is VideoEditorExportOutcome.Cancelled -> {
+                    exportProgress = 0f
+                    exportStatusText = outcome.message
+                    Toast.makeText(context, outcome.message, Toast.LENGTH_SHORT).show()
+                }
+
+                is VideoEditorExportOutcome.Failed -> {
+                    exportProgress = 0f
+                    exportErrorMessage = outcome.message
+                    exportStatusText = outcome.message
+                    Toast.makeText(context, outcome.message, Toast.LENGTH_LONG).show()
                 }
             }
         }
     }
 
-    // Sample Clips across multiple tracks
-    var videoClips by remember {
+    // Clips across multiple tracks (NEVER seed fake demo clips when opening a real saved project)
+    var videoClips by remember(requestedProjectId) {
         mutableStateOf(
-            listOf(
-                TimelineClip("v1", "Neon Alley Entry", 15f, 0f, NeonIndigo, ClipType.VIDEO, R.drawable.thumb_cyberpunk_1785491147932),
-                TimelineClip("v2", "Sunset Highway Reel", 20f, 15f, DeepPurple, ClipType.VIDEO, R.drawable.thumb_sunset_1785491163192),
-                TimelineClip("v3", "Cyber Drone Shot", 25f, 35f, ElectricBlue, ClipType.VIDEO, R.drawable.thumb_cyberpunk_1785491147932)
-            )
+            if (requestedProjectId != null) {
+                emptyList()
+            } else {
+                listOf(
+                    TimelineClip("v1", "Neon Alley Entry", 15f, 0f, NeonIndigo, ClipType.VIDEO, R.drawable.thumb_cyberpunk_1785491147932),
+                    TimelineClip("v2", "Sunset Highway Reel", 20f, 15f, DeepPurple, ClipType.VIDEO, R.drawable.thumb_sunset_1785491163192),
+                    TimelineClip("v3", "Cyber Drone Shot", 25f, 35f, ElectricBlue, ClipType.VIDEO, R.drawable.thumb_cyberpunk_1785491147932)
+                )
+            }
         )
     }
 
-    var audioClips by remember {
-        mutableStateOf(
-            listOf(
-                TimelineClip("a1", "Synthwave Cyber BGM.mp3", 40f, 0f, ElectricBlue, ClipType.AUDIO),
-                TimelineClip("a2", "AI Voiceover Narrative.wav", 18f, 10f, RadiantPink, ClipType.AUDIO)
+    timelineExportValidationRef = {
+        videoClips.sortedBy { it.startOffsetSeconds }.map { clip ->
+            TimelineExportClipSpec(
+                id = clip.id,
+                title = clip.title,
+                mediaUri = clip.mediaUri,
+                durationSeconds = clip.durationSeconds
             )
+        }
+    }
+
+    var audioClips by remember(requestedProjectId) {
+        mutableStateOf(
+            if (requestedProjectId != null) {
+                emptyList()
+            } else {
+                listOf(
+                    TimelineClip("a1", "Synthwave Cyber BGM.mp3", 40f, 0f, ElectricBlue, ClipType.AUDIO),
+                    TimelineClip("a2", "AI Voiceover Narrative.wav", 18f, 10f, RadiantPink, ClipType.AUDIO)
+                )
+            }
         )
     }
 
-    var textClips by remember {
+    var textClips by remember(requestedProjectId) {
         mutableStateOf(
-            listOf(
-                TimelineClip("t1", "Title: NEO TOKYO 2077", 12f, 2f, Color(0xFFF59E0B), ClipType.TEXT, textContent = "NEO TOKYO 2077"),
-                TimelineClip("t2", "Caption: Futuristic Vibe", 15f, 22f, Color(0xFF10B981), ClipType.TEXT, textContent = "Futuristic Vibe")
-            )
+            if (requestedProjectId != null) {
+                emptyList()
+            } else {
+                listOf(
+                    TimelineClip("t1", "Title: NEO TOKYO 2077", 12f, 2f, Color(0xFFF59E0B), ClipType.TEXT, textContent = "NEO TOKYO 2077"),
+                    TimelineClip("t2", "Caption: Futuristic Vibe", 15f, 22f, Color(0xFF10B981), ClipType.TEXT, textContent = "Futuristic Vibe")
+                )
+            }
         )
     }
 
-    var effectClips by remember {
+    var effectClips by remember(requestedProjectId) {
         mutableStateOf(
-            listOf(
-                TimelineClip("fx1", "Cyberpunk Glitch FX", 10f, 5f, RadiantPink, ClipType.EFFECT),
-                TimelineClip("fx2", "HDR ColorLUT Boost", 25f, 20f, DeepPurple, ClipType.EFFECT)
-            )
+            if (requestedProjectId != null) {
+                emptyList()
+            } else {
+                listOf(
+                    TimelineClip("fx1", "Cyberpunk Glitch FX", 10f, 5f, RadiantPink, ClipType.EFFECT),
+                    TimelineClip("fx2", "HDR ColorLUT Boost", 25f, 20f, DeepPurple, ClipType.EFFECT)
+                )
+            }
         )
     }
 
-    var stickerClips by remember {
+    var stickerClips by remember(requestedProjectId) {
         mutableStateOf(
-            listOf(
-                TimelineClip("s1", "Subscribe Badge", 8f, 12f, Color(0xFFEC4899), ClipType.STICKER)
-            )
+            if (requestedProjectId != null) {
+                emptyList()
+            } else {
+                listOf(
+                    TimelineClip("s1", "Subscribe Badge", 8f, 12f, Color(0xFFEC4899), ClipType.STICKER)
+                )
+            }
         )
     }
 
@@ -398,6 +586,7 @@ fun TimelineEditorScreen(
             audioClips = audioClips.filterNot { it.id == selectedClipId }
             textClips = textClips.filterNot { it.id == selectedClipId }
             effectClips = effectClips.filterNot { it.id == selectedClipId }
+            stickerClips = stickerClips.filterNot { it.id == selectedClipId }
             selectedClipId = null
         }
     }
@@ -419,11 +608,170 @@ fun TimelineEditorScreen(
     }
 
     // Sub-Editor Values
-    var speedCurveMultiplier by remember { mutableFloatStateOf(1.2f) }
-    var volumeLevel by remember { mutableFloatStateOf(100f) }
-    var exposureValue by remember { mutableFloatStateOf(0f) }
-    var contrastValue by remember { mutableFloatStateOf(10f) }
-    var saturationValue by remember { mutableFloatStateOf(15f) }
+    var speedCurveMultiplier by remember(requestedProjectId) { mutableFloatStateOf(1.2f) }
+    var volumeLevel by remember(requestedProjectId) { mutableFloatStateOf(100f) }
+    var exposureValue by remember(requestedProjectId) { mutableFloatStateOf(0f) }
+    var contrastValue by remember(requestedProjectId) { mutableFloatStateOf(10f) }
+    var saturationValue by remember(requestedProjectId) { mutableFloatStateOf(15f) }
+
+    fun TimelineClip.toSerializable(): SerializableTimelineClip {
+        return SerializableTimelineClip(
+            id = id,
+            title = title,
+            durationSeconds = durationSeconds,
+            startOffsetSeconds = startOffsetSeconds,
+            colorArgb = color.toArgb().toLong(),
+            typeName = type.name,
+            thumbnailRes = thumbnailRes,
+            textContent = textContent
+        )
+    }
+
+    fun SerializableTimelineClip.toTimelineClip(): TimelineClip {
+        val clipType = ClipType.entries.find { it.name == typeName } ?: ClipType.VIDEO
+        return TimelineClip(
+            id = id,
+            title = title,
+            durationSeconds = durationSeconds,
+            startOffsetSeconds = startOffsetSeconds,
+            color = Color(colorArgb.toInt()),
+            type = clipType,
+            thumbnailRes = thumbnailRes,
+            textContent = textContent
+        )
+    }
+
+    fun captureTimelineState(): TimelineEditorAutosaveState {
+        return TimelineEditorAutosaveState(
+            projectId = activeProjectId,
+            projectTitle = projectTitle,
+            currentPlayheadSec = currentPlayheadSec,
+            totalDurationSec = totalDurationSec,
+            zoomLevel = zoomLevel,
+            isMagneticSnapEnabled = isMagneticSnapEnabled,
+            isGridOverlayVisible = isGridOverlayVisible,
+            activeAspectRatio = activeAspectRatio,
+            speedCurveMultiplier = speedCurveMultiplier,
+            volumeLevel = volumeLevel,
+            exposureValue = exposureValue,
+            contrastValue = contrastValue,
+            saturationValue = saturationValue,
+            selectedClipId = selectedClipId,
+            trackOrder = trackOrder,
+            videoClips = videoClips.map { it.toSerializable() },
+            audioClips = audioClips.map { it.toSerializable() },
+            textClips = textClips.map { it.toSerializable() },
+            effectClips = effectClips.map { it.toSerializable() },
+            stickerClips = stickerClips.map { it.toSerializable() }
+        )
+    }
+
+    fun applyTimelineState(state: TimelineEditorAutosaveState) {
+        activeProjectId = state.projectId.ifBlank { activeProjectId }
+        projectTitle = state.projectTitle.ifBlank { "Untitled Project" }
+        currentPlayheadSec = state.currentPlayheadSec
+        totalDurationSec = state.totalDurationSec.takeIf { it > 0f } ?: 60f
+        zoomLevel = state.zoomLevel.coerceIn(0.5f, 2.5f)
+        isMagneticSnapEnabled = state.isMagneticSnapEnabled
+        isGridOverlayVisible = state.isGridOverlayVisible
+        activeAspectRatio = state.activeAspectRatio.ifBlank { "16:9" }
+        speedCurveMultiplier = state.speedCurveMultiplier
+        volumeLevel = state.volumeLevel
+        exposureValue = state.exposureValue
+        contrastValue = state.contrastValue
+        saturationValue = state.saturationValue
+        selectedClipId = state.selectedClipId
+        trackOrder = state.trackOrder.ifEmpty { TimelineEditorAutosaveState.DEFAULT_TRACK_ORDER }
+        videoClips = state.videoClips.map { it.toTimelineClip() }
+        audioClips = state.audioClips.map { it.toTimelineClip() }
+        textClips = state.textClips.map { it.toTimelineClip() }
+        effectClips = state.effectClips.map { it.toTimelineClip() }
+        stickerClips = state.stickerClips.map { it.toTimelineClip() }
+    }
+
+    var lastSavedState by remember(requestedProjectId) { mutableStateOf(captureTimelineState()) }
+    val currentSnapshot = captureTimelineState()
+    val hasUnsavedChanges = currentSnapshot != lastSavedState
+
+    // Load saved project & per-project crash recovery draft
+    LaunchedEffect(requestedProjectId) {
+        isProjectLoading = requestedProjectId != null
+        loadErrorMessage = null
+        when (
+            val loadRes = repository.getTimelineProjectState(
+                projectId = requestedProjectId,
+                excludeNewProjectId = activeProjectId
+            )
+        ) {
+            is RepositoryResult.Success -> {
+                val result = loadRes.data
+                if (result.savedState != null) {
+                    applyTimelineState(result.savedState)
+                    baselineSavedTimestampMs = result.savedLastModifiedMs
+                    lastSavedState = result.savedState
+                    allowAutoSave = true
+                } else {
+                    lastSavedState = captureTimelineState()
+                    allowAutoSave = true
+                }
+                if (result.recoverableDraft != null) {
+                    pendingRecoveryDraft = result.recoverableDraft
+                }
+                if (result.corruptDraftMessage != null) {
+                    corruptDraftMessage = result.corruptDraftMessage
+                    corruptDraftRowId = result.corruptDraftRowId
+                }
+            }
+            is RepositoryResult.Error -> {
+                loadErrorMessage = loadRes.message
+                allowAutoSave = false
+            }
+        }
+        isProjectLoading = false
+        isRecoveryCheckFinished = true
+    }
+
+    // Debounced per-project autosave
+    LaunchedEffect(currentSnapshot, isRecoveryCheckFinished, allowAutoSave, pendingRecoveryDraft) {
+        if (!isRecoveryCheckFinished || !allowAutoSave || pendingRecoveryDraft != null) return@LaunchedEffect
+        if (currentSnapshot == lastSavedState) return@LaunchedEffect
+        delay(1200L)
+        when (val res = repository.saveTimelineAutoDraft(currentSnapshot, baselineSavedTimestampMs)) {
+            is RepositoryResult.Success -> autosaveErrorMessage = null
+            is RepositoryResult.Error -> autosaveErrorMessage = res.message
+        }
+    }
+
+    // Lifecycle ON_STOP flush
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP &&
+                isRecoveryCheckFinished &&
+                allowAutoSave &&
+                pendingRecoveryDraft == null
+            ) {
+                val snapshot = captureTimelineState()
+                if (snapshot != lastSavedState) {
+                    coroutineScope.launch {
+                        when (val res = repository.saveTimelineAutoDraft(snapshot, baselineSavedTimestampMs)) {
+                            is RepositoryResult.Success -> autosaveErrorMessage = null
+                            is RepositoryResult.Error -> autosaveErrorMessage = res.message
+                        }
+                    }
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    BackHandler(enabled = !isExporting) {
+        if (hasUnsavedChanges && allowAutoSave) {
+            showUnsavedExitDialog = true
+        } else {
+            onNavigateBack()
+        }
+    }
 
     Column(
         modifier = modifier
@@ -431,6 +779,110 @@ fun TimelineEditorScreen(
             .background(ObsidianBackground)
             .statusBarsPadding()
     ) {
+        if (isProjectLoading) {
+            LinearProgressIndicator(
+                modifier = Modifier.fillMaxWidth(),
+                color = ElectricBlue
+            )
+        }
+
+        if (loadErrorMessage != null) {
+            Surface(
+                color = RadiantPink.copy(alpha = 0.16f),
+                shape = RoundedCornerShape(10.dp),
+                border = androidx.compose.foundation.BorderStroke(1.dp, RadiantPink.copy(alpha = 0.55f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 4.dp)
+                    .testTag("timeline_load_error_banner")
+            ) {
+                Text(
+                    text = loadErrorMessage ?: "Unable to load timeline project.",
+                    color = TextPrimary,
+                    fontSize = 11.sp,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                )
+            }
+        }
+
+        if (autosaveErrorMessage != null) {
+            Surface(
+                color = RadiantPink.copy(alpha = 0.16f),
+                shape = RoundedCornerShape(10.dp),
+                border = androidx.compose.foundation.BorderStroke(1.dp, RadiantPink.copy(alpha = 0.55f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 4.dp)
+                    .testTag("timeline_autosave_error_banner")
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = autosaveErrorMessage ?: "Autosave error",
+                        color = TextPrimary,
+                        fontSize = 11.sp,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(
+                        onClick = {
+                            coroutineScope.launch {
+                                when (val res = repository.saveTimelineAutoDraft(captureTimelineState(), baselineSavedTimestampMs)) {
+                                    is RepositoryResult.Success -> autosaveErrorMessage = null
+                                    is RepositoryResult.Error -> autosaveErrorMessage = res.message
+                                }
+                            }
+                        }
+                    ) {
+                        Text("Retry", color = ElectricBlue, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        }
+
+        if (corruptDraftMessage != null) {
+            Surface(
+                color = Color(0xFFFF9100).copy(alpha = 0.16f),
+                shape = RoundedCornerShape(10.dp),
+                border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFFFF9100).copy(alpha = 0.55f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 4.dp)
+                    .testTag("timeline_corrupt_draft_banner")
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = corruptDraftMessage ?: "Corrupted recovery draft skipped",
+                        color = TextPrimary,
+                        fontSize = 11.sp,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(
+                        onClick = {
+                            val rowId = corruptDraftRowId
+                            corruptDraftMessage = null
+                            corruptDraftRowId = null
+                            if (rowId != null) {
+                                coroutineScope.launch { repository.discardAutoDraft(rowId) }
+                            }
+                        }
+                    ) {
+                        Text("Dismiss", color = Color(0xFFFF9100), fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        }
+
         // TOP APP BAR / HEADER
         Row(
             modifier = Modifier
@@ -439,12 +891,18 @@ fun TimelineEditorScreen(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
                 IconButton(
-                    onClick = onNavigateBack,
+                    onClick = {
+                        if (hasUnsavedChanges && allowAutoSave) {
+                            showUnsavedExitDialog = true
+                        } else {
+                            onNavigateBack()
+                        }
+                    },
                     modifier = Modifier
                         .testTag("editor_back_button")
-                        .size(36.dp)
+                        .minimumInteractiveComponentSize()
                         .clip(CircleShape)
                         .background(CharcoalSurface)
                 ) {
@@ -456,9 +914,16 @@ fun TimelineEditorScreen(
                     )
                 }
 
-                Spacer(modifier = Modifier.width(10.dp))
+                Spacer(modifier = Modifier.width(8.dp))
 
-                Column {
+                Column(
+                    modifier = Modifier
+                        .clickable {
+                            renameInput = projectTitle
+                            showRenameDialog = true
+                        }
+                        .testTag("timeline_title_edit_trigger")
+                ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
                             text = projectTitle,
@@ -492,8 +957,8 @@ fun TimelineEditorScreen(
                             )
                         }
                         Text(
-                            text = " • Saved",
-                            color = TextMuted,
+                            text = if (hasUnsavedChanges) " • Unsaved" else " • Saved",
+                            color = if (hasUnsavedChanges) Color(0xFFFFB300) else TextMuted,
                             fontSize = 10.sp
                         )
                     }
@@ -505,7 +970,7 @@ fun TimelineEditorScreen(
                 IconButton(
                     onClick = { handleUndo() },
                     enabled = canUndo,
-                    modifier = Modifier.size(34.dp)
+                    modifier = Modifier.minimumInteractiveComponentSize()
                 ) {
                     Icon(
                         imageVector = Icons.AutoMirrored.Filled.Undo,
@@ -519,7 +984,7 @@ fun TimelineEditorScreen(
                 IconButton(
                     onClick = { handleRedo() },
                     enabled = canRedo,
-                    modifier = Modifier.size(34.dp)
+                    modifier = Modifier.minimumInteractiveComponentSize()
                 ) {
                     Icon(
                         imageVector = Icons.AutoMirrored.Filled.Redo,
@@ -529,10 +994,40 @@ fun TimelineEditorScreen(
                     )
                 }
 
+                // Explicit Save Button
+                IconButton(
+                    onClick = {
+                        coroutineScope.launch {
+                            when (val res = repository.saveTimelineUserProject(captureTimelineState())) {
+                                is RepositoryResult.Success -> {
+                                    baselineSavedTimestampMs = res.data.lastModifiedMs
+                                    lastSavedState = captureTimelineState()
+                                    autosaveErrorMessage = null
+                                    Toast.makeText(context, "Timeline saved", Toast.LENGTH_SHORT).show()
+                                }
+                                is RepositoryResult.Error -> {
+                                    autosaveErrorMessage = res.message
+                                    Toast.makeText(context, res.message, Toast.LENGTH_LONG).show()
+                                }
+                            }
+                        }
+                    },
+                    enabled = allowAutoSave,
+                    modifier = Modifier.testTag("timeline_save_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Save,
+                        contentDescription = "Save Timeline",
+                        tint = if (hasUnsavedChanges) ElectricBlue else TextPrimary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+
                 // Magnetic Snap Toggle
                 Box(
                     modifier = Modifier
                         .testTag("editor_magnetic_snap_toggle")
+                        .minimumInteractiveComponentSize()
                         .clip(CircleShape)
                         .background(if (isMagneticSnapEnabled) ElectricBlue.copy(alpha = 0.2f) else CharcoalSurface)
                         .clickable { isMagneticSnapEnabled = !isMagneticSnapEnabled }
@@ -546,12 +1041,13 @@ fun TimelineEditorScreen(
                     )
                 }
 
-                Spacer(modifier = Modifier.width(8.dp))
+                Spacer(modifier = Modifier.width(6.dp))
 
                 // Prominent Export Button
                 Box(
                     modifier = Modifier
                         .testTag("editor_export_button")
+                        .minimumInteractiveComponentSize()
                         .clip(RoundedCornerShape(20.dp))
                         .background(
                             Brush.horizontalGradient(listOf(ElectricBlue, RadiantPink))
@@ -610,8 +1106,11 @@ fun TimelineEditorScreen(
                 }
             }
 
-            // Text Track Overlay Simulation
-            if (currentPlayheadSec in 2f..14f) {
+            // Text Track Overlay from actual textClips at playhead
+            val activeOverlayText = textClips.firstOrNull {
+                currentPlayheadSec in it.startOffsetSeconds..(it.startOffsetSeconds + it.durationSeconds)
+            }?.textContent
+            if (!activeOverlayText.isNullOrBlank()) {
                 Box(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
@@ -622,7 +1121,7 @@ fun TimelineEditorScreen(
                         .padding(horizontal = 16.dp, vertical = 6.dp)
                 ) {
                     Text(
-                        text = "NEO TOKYO 2077",
+                        text = activeOverlayText,
                         color = Color.White,
                         fontSize = 16.sp,
                         fontWeight = FontWeight.ExtraBold,
@@ -1190,28 +1689,41 @@ fun TimelineEditorScreen(
 
                         Spacer(modifier = Modifier.height(6.dp))
 
-                        // TRACK 2: OVERLAY / PIP TRACK (V2)
+                        // TRACK 2: STICKER / OVERLAY TRACK (V2)
                         TrackRow(
                             trackLabel = "V2",
                             trackIcon = Icons.Default.Layers,
                             trackColor = DeepPurple
                         ) {
-                            Box(
-                                modifier = Modifier
-                                    .padding(start = 120.dp)
-                                    .width((20f * 6 * zoomLevel).dp)
-                                    .height(36.dp)
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(DeepPurple.copy(alpha = 0.6f))
-                                    .border(1.dp, GlassBorder, RoundedCornerShape(10.dp))
-                                    .padding(horizontal = 8.dp, vertical = 6.dp)
+                            Row(
+                                modifier = Modifier.padding(start = 60.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                Text(
-                                    text = "PIP Overlay Video.mp4",
-                                    color = Color.White,
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.SemiBold
-                                )
+                                stickerClips.forEach { clip ->
+                                    val isSelected = clip.id == selectedClipId
+                                    Box(
+                                        modifier = Modifier
+                                            .width((clip.durationSeconds * 6 * zoomLevel).dp)
+                                            .height(36.dp)
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(clip.color.copy(alpha = 0.6f))
+                                            .border(
+                                                width = if (isSelected) 2.dp else 1.dp,
+                                                color = if (isSelected) ElectricBlue else GlassBorder,
+                                                shape = RoundedCornerShape(10.dp)
+                                            )
+                                            .clickable { selectedClipId = clip.id }
+                                            .padding(horizontal = 8.dp, vertical = 6.dp)
+                                    ) {
+                                        Text(
+                                            text = clip.title,
+                                            color = Color.White,
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1
+                                        )
+                                    }
+                                }
                             }
                         }
 
@@ -1715,6 +2227,221 @@ fun TimelineEditorScreen(
                 }
             }
         }
+    }
+
+    // Rename Timeline Project Dialog
+    if (showRenameDialog) {
+        AlertDialog(
+            onDismissRequest = { showRenameDialog = false },
+            properties = DialogProperties(usePlatformDefaultWidth = false),
+            modifier = Modifier
+                .widthIn(max = 400.dp)
+                .padding(horizontal = 24.dp),
+            title = { Text("Rename Timeline", color = TextPrimary, fontSize = 17.sp, fontWeight = FontWeight.Bold) },
+            text = {
+                OutlinedTextField(
+                    value = renameInput,
+                    onValueChange = { renameInput = it },
+                    singleLine = true,
+                    label = { Text("Project Title") },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("timeline_rename_input")
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        projectTitle = renameInput.trim().ifBlank { "Untitled Project" }
+                        showRenameDialog = false
+                    }
+                ) {
+                    Text("Apply")
+                }
+            },
+            dismissButton = {
+                OutlinedButton(onClick = { showRenameDialog = false }) {
+                    Text("Cancel")
+                }
+            },
+            containerColor = CharcoalSurface
+        )
+    }
+
+    // Crash Recovery Dialog (Timeline Editor)
+    val draftToRecover = pendingRecoveryDraft
+    if (draftToRecover != null) {
+        AlertDialog(
+            onDismissRequest = { /* Force explicit choice */ },
+            properties = DialogProperties(usePlatformDefaultWidth = false),
+            modifier = Modifier
+                .widthIn(max = 420.dp)
+                .padding(horizontal = 24.dp)
+                .testTag("timeline_recovery_dialog"),
+            title = {
+                Text(
+                    text = "Recover Unsaved Timeline?",
+                    color = ElectricBlue,
+                    fontSize = 17.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Text(
+                    text = "An autosaved draft for \"${draftToRecover.state.projectTitle}\" with ${draftToRecover.state.videoClips.size} video clips was found. Restore or discard it?",
+                    color = TextSecondary,
+                    fontSize = 13.sp
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        applyTimelineState(draftToRecover.state)
+                        pendingRecoveryDraft = null
+                        Toast.makeText(context, "Timeline draft restored", Toast.LENGTH_SHORT).show()
+                    },
+                    modifier = Modifier.testTag("timeline_restore_draft_button")
+                ) {
+                    Text("Restore")
+                }
+            },
+            dismissButton = {
+                OutlinedButton(
+                    onClick = { showDiscardDraftConfirm = true },
+                    modifier = Modifier.testTag("timeline_discard_draft_button")
+                ) {
+                    Text("Discard", color = RadiantPink)
+                }
+            },
+            containerColor = CharcoalSurface
+        )
+    }
+
+    if (showDiscardDraftConfirm && draftToRecover != null) {
+        AlertDialog(
+            onDismissRequest = { showDiscardDraftConfirm = false },
+            properties = DialogProperties(usePlatformDefaultWidth = false),
+            modifier = Modifier
+                .widthIn(max = 400.dp)
+                .padding(horizontal = 24.dp)
+                .testTag("timeline_discard_confirm_dialog"),
+            title = { Text("Discard Autosaved Timeline?", color = RadiantPink, fontSize = 17.sp, fontWeight = FontWeight.Bold) },
+            text = {
+                Text(
+                    text = "This removes the temporary autosave draft while keeping your last saved timeline project intact.",
+                    color = TextSecondary,
+                    fontSize = 13.sp
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val rowId = draftToRecover.draftRowId
+                        showDiscardDraftConfirm = false
+                        pendingRecoveryDraft = null
+                        coroutineScope.launch {
+                            when (val res = repository.discardAutoDraft(rowId)) {
+                                is RepositoryResult.Error -> autosaveErrorMessage = res.message
+                                is RepositoryResult.Success -> autosaveErrorMessage = null
+                            }
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = RadiantPink)
+                ) {
+                    Text("Confirm Discard", color = Color.White)
+                }
+            },
+            dismissButton = {
+                OutlinedButton(onClick = { showDiscardDraftConfirm = false }) {
+                    Text("Keep Draft")
+                }
+            },
+            containerColor = CharcoalSurface
+        )
+    }
+
+    // Unsaved Exit Dialog
+    if (showUnsavedExitDialog) {
+        AlertDialog(
+            onDismissRequest = { showUnsavedExitDialog = false },
+            properties = DialogProperties(usePlatformDefaultWidth = false),
+            modifier = Modifier
+                .widthIn(max = 420.dp)
+                .padding(horizontal = 24.dp)
+                .testTag("timeline_unsaved_exit_dialog"),
+            title = { Text("Save Timeline Changes?", color = TextPrimary, fontSize = 17.sp, fontWeight = FontWeight.Bold) },
+            text = {
+                Text(
+                    text = "You have unsaved timeline edits. Save before leaving or discard this session's temporary draft?",
+                    color = TextSecondary,
+                    fontSize = 13.sp
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showUnsavedExitDialog = false
+                        coroutineScope.launch {
+                            when (val res = repository.saveTimelineUserProject(captureTimelineState())) {
+                                is RepositoryResult.Success -> {
+                                    baselineSavedTimestampMs = res.data.lastModifiedMs
+                                    lastSavedState = captureTimelineState()
+                                    onNavigateBack()
+                                }
+                                is RepositoryResult.Error -> {
+                                    autosaveErrorMessage = res.message
+                                }
+                            }
+                        }
+                    }
+                ) {
+                    Text("Save & Exit")
+                }
+            },
+            dismissButton = {
+                Row {
+                    OutlinedButton(
+                        onClick = {
+                            showUnsavedExitDialog = false
+                            val currentId = activeProjectId
+                            coroutineScope.launch {
+                                repository.discardAutoDraft(
+                                    VisionCutRepository.autosaveDraftRowId(AutosaveEditorType.TIMELINE_EDITOR, currentId)
+                                )
+                                onNavigateBack()
+                            }
+                        }
+                    ) {
+                        Text("Discard", color = RadiantPink)
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    OutlinedButton(onClick = { showUnsavedExitDialog = false }) {
+                        Text("Cancel")
+                    }
+                }
+            },
+            containerColor = CharcoalSurface
+        )
+    }
+
+    // Export Error Dialog
+    if (exportErrorMessage != null) {
+        AlertDialog(
+            onDismissRequest = { exportErrorMessage = null },
+            properties = DialogProperties(usePlatformDefaultWidth = false),
+            modifier = Modifier
+                .widthIn(max = 400.dp)
+                .padding(horizontal = 24.dp)
+                .testTag("timeline_export_error_dialog"),
+            title = { Text("Export Failed", color = RadiantPink, fontSize = 17.sp, fontWeight = FontWeight.Bold) },
+            text = { Text(exportErrorMessage ?: "Export failed.", color = TextSecondary, fontSize = 13.sp) },
+            confirmButton = {
+                Button(onClick = { exportErrorMessage = null }) {
+                    Text("OK")
+                }
+            },
+            containerColor = CharcoalSurface
+        )
     }
 }
 

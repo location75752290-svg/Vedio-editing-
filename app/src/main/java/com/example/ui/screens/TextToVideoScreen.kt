@@ -2,6 +2,7 @@
 package com.example.ui.screens
 
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.compose.ui.platform.testTag
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
@@ -25,6 +26,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -162,6 +164,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -179,15 +182,22 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.example.domain.db.AppDatabase
-import com.example.domain.db.TextToVideoProjectEntity
+import androidx.compose.ui.window.DialogProperties
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import android.util.Log
+import com.example.domain.model.AutosaveEditorType
 import com.example.domain.model.CameraDirectionType
+import com.example.domain.model.RecoverableTtvDraft
 import com.example.domain.model.ScriptAnalysisData
 import com.example.domain.model.TextToVideoProject
 import com.example.domain.model.TextToVideoScene
 import com.example.domain.model.TtvAspectRatio
 import com.example.domain.model.TtvCharacter
 import com.example.domain.model.TtvMusicConfig
+import com.example.domain.repository.RepositoryResult
+import com.example.domain.repository.VisionCutRepository
 import com.example.domain.model.TtvProjectStatus
 import com.example.domain.model.TtvVoiceProfile
 import com.example.domain.model.VideoPromptCategory
@@ -195,6 +205,7 @@ import com.example.domain.model.VideoVisualStyle
 import com.example.domain.model.VisionCutProjectData
 import com.example.engine.AIMusicProvider
 import com.example.engine.CharacterConsistencyEngine
+import com.example.engine.SnapshotResult
 import com.example.engine.TextToVideoEngine
 import com.google.gson.Gson
 import kotlinx.coroutines.delay
@@ -235,33 +246,60 @@ fun TextToVideoScreen(
     onExportVideo: (VisionCutProjectData) -> Unit,
     onOpenProviderSettings: () -> Unit = {},
     onOpenGenerationQueue: () -> Unit = {},
+    initialProjectId: String? = null,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val lifecycleOwner = LocalLifecycleOwner.current
     val gson = remember { Gson() }
-    val database = remember { AppDatabase.getDatabase(context) }
+    val repository = remember { VisionCutRepository(context) }
     val ttvEngine = remember { TextToVideoEngine(context) }
     val characterEngine = remember { CharacterConsistencyEngine(context) }
     val musicProvider = remember { AIMusicProvider(context) }
 
-    // Project State
-    var currentProject by remember {
+    val requestedProjectId = initialProjectId?.trim()?.takeIf { it.isNotEmpty() }
+
+    // Project State: load blank placeholder bound to requestedProjectId when opening existing ID,
+    // or default template when starting a brand-new project.
+    var currentProject by remember(requestedProjectId) {
         mutableStateOf(
-            TextToVideoProject(
-                title = "Cinematic Breakthrough",
-                rawPrompt = "Create a cinematic story about an ambitious young developer who overcomes late-night bugs to build a breakthrough mobile application.",
-                promptCategory = VideoPromptCategory.CINEMATIC,
-                visualStyle = VideoVisualStyle.CINEMATIC,
-                aspectRatio = TtvAspectRatio.PORTRAIT_9_16,
-                characters = characterEngine.createDefaultCharacters()
-            )
+            if (requestedProjectId != null) {
+                TextToVideoProject(
+                    id = requestedProjectId,
+                    title = "",
+                    rawPrompt = "",
+                    characters = emptyList()
+                )
+            } else {
+                TextToVideoProject(
+                    title = "Cinematic Breakthrough",
+                    rawPrompt = "Create a cinematic story about an ambitious young developer who overcomes late-night bugs to build a breakthrough mobile application.",
+                    promptCategory = VideoPromptCategory.CINEMATIC,
+                    visualStyle = VideoVisualStyle.CINEMATIC,
+                    aspectRatio = TtvAspectRatio.PORTRAIT_9_16,
+                    characters = characterEngine.createDefaultCharacters()
+                )
+            }
         )
     }
+    val initialTemplateBaseline = remember(requestedProjectId) {
+        if (requestedProjectId == null) currentProject else null
+    }
 
-    var selectedTab by remember { mutableStateOf(TtvWorkspaceTab.SCRIPT) }
-    var scriptAnalysisData by remember { mutableStateOf<ScriptAnalysisData?>(null) }
-    var assembledProjectData by remember { mutableStateOf<VisionCutProjectData?>(null) }
+    var isInitialProjectLoading by remember(requestedProjectId) { mutableStateOf(requestedProjectId != null) }
+    var projectLoadError by remember(requestedProjectId) { mutableStateOf<String?>(null) }
+    var allowAutoSave by remember(requestedProjectId) { mutableStateOf(requestedProjectId == null) }
+    var lastPersistedProject by remember(requestedProjectId) { mutableStateOf<TextToVideoProject?>(null) }
+    var lastAutosavedDraftProject by remember(requestedProjectId) { mutableStateOf<TextToVideoProject?>(null) }
+    var baselineSavedTimestampMs by remember(requestedProjectId) { mutableLongStateOf(0L) }
+    var autosaveErrorMessage by remember(requestedProjectId) { mutableStateOf<String?>(null) }
+    var corruptDraftMessage by remember(requestedProjectId) { mutableStateOf<String?>(null) }
+    var corruptDraftRowId by remember(requestedProjectId) { mutableStateOf<String?>(null) }
+
+    var selectedTab by remember(requestedProjectId) { mutableStateOf(TtvWorkspaceTab.SCRIPT) }
+    var scriptAnalysisData by remember(requestedProjectId) { mutableStateOf<ScriptAnalysisData?>(null) }
+    var assembledProjectData by remember(requestedProjectId) { mutableStateOf<VisionCutProjectData?>(null) }
     var polishAuditReport by remember { mutableStateOf<PolishAuditReport?>(null) }
 
     // Pipeline Execution State
@@ -325,8 +363,9 @@ fun TextToVideoScreen(
     var showAudioVideoSyncDialog by remember { mutableStateOf(false) }
     var sceneForAudioVideoSync by remember { mutableStateOf<TextToVideoScene?>(null) }
     var showMediaStorageDialog by remember { mutableStateOf(false) }
-    var unfinishedProjectToRecover by remember { mutableStateOf<TextToVideoProject?>(null) }
-    var hasCheckedRecovery by remember { mutableStateOf(false) }
+    var recoverableTtvDraft by remember(requestedProjectId) { mutableStateOf<RecoverableTtvDraft?>(null) }
+    var showDiscardDraftConfirm by remember { mutableStateOf(false) }
+    var hasCheckedRecovery by remember(requestedProjectId) { mutableStateOf(false) }
 
     // Advanced Generation & Provider Controls
     var generationSeed by remember { mutableStateOf<Long?>(null) }
@@ -370,6 +409,9 @@ fun TextToVideoScreen(
         activeSession = session
         scope.launch {
             try {
+                if (currentProject.scenes.isNotEmpty()) {
+                    versionManager.createAutoSnapshot(currentProject, "Pre-Generation Backup")
+                }
                 val (finalProject, timelineData) = ttvEngine.runGenerationSession(session, currentProject) { updatedSession ->
                     activeSession = updatedSession
                     currentProject = currentProject.copy(
@@ -378,6 +420,9 @@ fun TextToVideoScreen(
                     )
                 }
                 currentProject = finalProject
+                lastPersistedProject = finalProject
+                lastAutosavedDraftProject = null
+                baselineSavedTimestampMs = finalProject.updatedAt
                 assembledProjectData = timelineData
                 polishAuditReport = ttvEngine.auditVideoQuality(currentProject)
                 if (finalProject.status == TtvProjectStatus.READY_FOR_EXPORT) {
@@ -397,12 +442,17 @@ fun TextToVideoScreen(
         showGenerationCostDialog = true
     }
 
-    fun validateAndExport() {
+    fun validateAndExport(warningsAlreadyConfirmed: Boolean = false) {
         val qualityChecker = VideoQualityChecker(context)
         val auditReport = qualityChecker.performFullQualityAudit(currentProject)
         if (!auditReport.isReadyForExport) {
             showQualityCheckDialog = true
             Toast.makeText(context, "Broadcast Pre-Flight: Critical errors must be resolved before export", Toast.LENGTH_LONG).show()
+            return
+        }
+
+        if (!warningsAlreadyConfirmed && auditReport.warningCount > 0) {
+            showQualityCheckDialog = true
             return
         }
 
@@ -485,23 +535,99 @@ fun TextToVideoScreen(
         )
     }
 
-    // Auto-save project draft into Room
-    LaunchedEffect(currentProject.scenes.size, currentProject.visualStyle, currentProject.aspectRatio) {
-        if (currentProject.scenes.isNotEmpty()) {
-            try {
-                val entity = TextToVideoProjectEntity(
-                    id = currentProject.id,
-                    title = currentProject.title,
-                    rawPrompt = currentProject.rawPrompt,
-                    categoryName = currentProject.promptCategory.name,
-                    visualStyleName = currentProject.visualStyle.name,
-                    aspectRatioName = currentProject.aspectRatio.name,
-                    statusName = currentProject.status.name,
-                    sceneCount = currentProject.scenes.size,
-                    projectJson = gson.toJson(currentProject)
-                )
-                database.textToVideoDao().insertProject(entity)
-            } catch (_: Exception) {}
+    fun normalizeComparableTtv(project: TextToVideoProject): TextToVideoProject {
+        return project.copy(createdAt = 0L, updatedAt = 0L)
+    }
+
+    fun hasDirtyTtvEdits(): Boolean {
+        val currentNorm = normalizeComparableTtv(currentProject)
+        val baseline = lastPersistedProject ?: initialTemplateBaseline
+        if (baseline != null && currentNorm == normalizeComparableTtv(baseline)) return false
+        val lastDraft = lastAutosavedDraftProject
+        if (lastDraft != null && currentNorm == normalizeComparableTtv(lastDraft)) return false
+        return currentProject.title.isNotBlank() ||
+            currentProject.rawPrompt.isNotBlank() ||
+            currentProject.scenes.isNotEmpty()
+    }
+
+    // Debounced per-project autosave (supports pre-storyboard title/prompt edits & storyboard edits without clobbering saved rows)
+    LaunchedEffect(
+        allowAutoSave,
+        isInitialProjectLoading,
+        isPipelineRunning,
+        hasCheckedRecovery,
+        recoverableTtvDraft,
+        currentProject
+    ) {
+        if (!allowAutoSave || isInitialProjectLoading || isPipelineRunning || !hasCheckedRecovery || recoverableTtvDraft != null) {
+            return@LaunchedEffect
+        }
+        val currentNorm = normalizeComparableTtv(currentProject)
+        val savedBaseline = lastPersistedProject ?: initialTemplateBaseline
+        if (savedBaseline != null && currentNorm == normalizeComparableTtv(savedBaseline)) {
+            return@LaunchedEffect
+        }
+        val lastDraft = lastAutosavedDraftProject
+        if (lastDraft != null && currentNorm == normalizeComparableTtv(lastDraft)) {
+            return@LaunchedEffect
+        }
+        val hasMeaningfulContent = currentProject.title.isNotBlank() ||
+            currentProject.rawPrompt.isNotBlank() ||
+            currentProject.scenes.isNotEmpty()
+        if (!hasMeaningfulContent) return@LaunchedEffect
+
+        delay(900L)
+        if (isPipelineRunning) return@LaunchedEffect
+        when (val saveRes = repository.saveTextToVideoAutoDraft(currentProject, baselineSavedTimestampMs)) {
+            is RepositoryResult.Success -> {
+                lastAutosavedDraftProject = currentProject
+                autosaveErrorMessage = null
+            }
+            is RepositoryResult.Error -> {
+                autosaveErrorMessage = saveRes.message
+                Log.w("TextToVideoScreen", "Auto-save failed: ${saveRes.message}", saveRes.cause)
+            }
+        }
+    }
+
+    // Lifecycle ON_STOP flush
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP &&
+                allowAutoSave &&
+                !isInitialProjectLoading &&
+                !isPipelineRunning &&
+                hasCheckedRecovery &&
+                recoverableTtvDraft == null &&
+                hasDirtyTtvEdits()
+            ) {
+                val snapshot = currentProject
+                scope.launch {
+                    when (val saveRes = repository.saveTextToVideoAutoDraft(snapshot, baselineSavedTimestampMs)) {
+                        is RepositoryResult.Success -> {
+                            lastAutosavedDraftProject = snapshot
+                            autosaveErrorMessage = null
+                        }
+                        is RepositoryResult.Error -> {
+                            autosaveErrorMessage = saveRes.message
+                        }
+                    }
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    BackHandler(enabled = !isPipelineRunning) {
+        if (allowAutoSave && !isInitialProjectLoading && hasCheckedRecovery && recoverableTtvDraft == null && hasDirtyTtvEdits()) {
+            val snapshot = currentProject
+            scope.launch {
+                repository.saveTextToVideoAutoDraft(snapshot, baselineSavedTimestampMs)
+                onBack()
+            }
+        } else {
+            onBack()
         }
     }
 
@@ -536,29 +662,65 @@ fun TextToVideoScreen(
         caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) ?: true
     }
 
-    LaunchedEffect(Unit) {
-        if (!hasCheckedRecovery) {
-            hasCheckedRecovery = true
-            try {
-                val saved = ProjectFileManager.listSavedProjects(context)
-                val candidate = saved.firstOrNull { it.id != currentProject.id && it.videoUri.isNotBlank() }
-                if (candidate != null) {
-                    val candidateScene = TextToVideoScene(
-                        sceneNumber = 1,
-                        visualDescription = candidate.name.ifBlank { "Restored project sequence" },
-                        narrationText = candidate.name,
-                        durationSeconds = (candidate.videoDurationMs / 1000f).coerceIn(2.0f, 60.0f),
-                        generatedMediaUri = candidate.videoUri,
-                        isVisualReady = true
-                    )
-                    unfinishedProjectToRecover = currentProject.copy(
-                        id = candidate.id,
-                        title = candidate.name,
-                        scenes = listOf(candidateScene)
-                    )
+    LaunchedEffect(requestedProjectId) {
+        isInitialProjectLoading = requestedProjectId != null
+        projectLoadError = null
+        when (
+            val loadResult = repository.loadTextToVideoProjectWithRecovery(
+                requestedProjectId = requestedProjectId,
+                excludeNewId = currentProject.id
+            )
+        ) {
+            is RepositoryResult.Success -> {
+                val loadPayload = loadResult.data
+                if (requestedProjectId != null) {
+                    val loaded = loadPayload.savedProject
+                    if (loaded != null) {
+                        currentProject = loaded
+                        lastPersistedProject = loaded
+                        baselineSavedTimestampMs = loaded.updatedAt
+                        allowAutoSave = true
+                        if (loaded.scenes.isNotEmpty()) {
+                            scriptAnalysisData = ttvEngine.buildScriptAnalysisSummary(loaded)
+                            val hasReadyVisuals = loaded.scenes.any { it.isVisualReady } ||
+                                loaded.status == TtvProjectStatus.READY_FOR_EXPORT ||
+                                loaded.status == TtvProjectStatus.COMPLETED
+                            if (hasReadyVisuals) {
+                                assembledProjectData = ttvEngine.assembleProjectTimeline(loaded)
+                                selectedTab = TtvWorkspaceTab.PREVIEW_POLISH
+                            } else {
+                                selectedTab = TtvWorkspaceTab.STORYBOARD
+                            }
+                        }
+                    } else if (loadPayload.recoverableDraft == null) {
+                        projectLoadError = "Saved project '$requestedProjectId' was not found."
+                        allowAutoSave = false
+                        Toast.makeText(context, projectLoadError, Toast.LENGTH_LONG).show()
+                    } else {
+                        allowAutoSave = true
+                    }
                 }
-            } catch (_: Exception) {}
+                if (loadPayload.recoverableDraft != null) {
+                    recoverableTtvDraft = loadPayload.recoverableDraft
+                }
+                if (loadPayload.corruptDraftMessage != null) {
+                    corruptDraftMessage = loadPayload.corruptDraftMessage
+                    corruptDraftRowId = loadPayload.corruptDraftRowId
+                }
+            }
+            is RepositoryResult.Error -> {
+                if (requestedProjectId != null) {
+                    projectLoadError = loadResult.message
+                    allowAutoSave = false
+                    Log.w("TextToVideoScreen", "Failed loading project '$requestedProjectId': ${loadResult.message}", loadResult.cause)
+                    Toast.makeText(context, "Unable to load project: ${loadResult.message}", Toast.LENGTH_LONG).show()
+                } else {
+                    Log.w("TextToVideoScreen", "Unable to check interrupted Text-to-Video sessions: ${loadResult.message}", loadResult.cause)
+                }
+            }
         }
+        hasCheckedRecovery = true
+        isInitialProjectLoading = false
     }
 
     Column(
@@ -567,6 +729,111 @@ fun TextToVideoScreen(
             .background(ObsidianBg)
             .statusBarsPadding()
     ) {
+        if (isInitialProjectLoading) {
+            LinearProgressIndicator(
+                modifier = Modifier.fillMaxWidth(),
+                color = NeonCyan
+            )
+        }
+        if (projectLoadError != null) {
+            Surface(
+                color = AmberGold.copy(alpha = 0.15f),
+                border = androidx.compose.foundation.BorderStroke(1.dp, AmberGold.copy(alpha = 0.5f)),
+                shape = RoundedCornerShape(8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 4.dp)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(Icons.Default.Warning, contentDescription = null, tint = AmberGold, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(projectLoadError.orEmpty(), color = AmberGold, fontSize = 11.sp)
+                }
+            }
+        }
+        if (autosaveErrorMessage != null) {
+            Surface(
+                color = RoseRed.copy(alpha = 0.16f),
+                border = androidx.compose.foundation.BorderStroke(1.dp, RoseRed.copy(alpha = 0.55f)),
+                shape = RoundedCornerShape(8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 4.dp)
+                    .testTag("ttv_autosave_error_banner")
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = autosaveErrorMessage ?: "Autosave failed",
+                        color = Color.White,
+                        fontSize = 11.sp,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(
+                        onClick = {
+                            val snapshot = currentProject
+                            scope.launch {
+                                when (val res = repository.saveTextToVideoAutoDraft(snapshot, baselineSavedTimestampMs)) {
+                                    is RepositoryResult.Success -> {
+                                        lastAutosavedDraftProject = snapshot
+                                        autosaveErrorMessage = null
+                                    }
+                                    is RepositoryResult.Error -> autosaveErrorMessage = res.message
+                                }
+                            }
+                        }
+                    ) {
+                        Text("Retry", color = NeonCyan, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        }
+        if (corruptDraftMessage != null) {
+            Surface(
+                color = AmberGold.copy(alpha = 0.15f),
+                border = androidx.compose.foundation.BorderStroke(1.dp, AmberGold.copy(alpha = 0.5f)),
+                shape = RoundedCornerShape(8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 4.dp)
+                    .testTag("ttv_corrupt_draft_banner")
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = corruptDraftMessage ?: "Corrupted autosave draft skipped",
+                        color = Color.White,
+                        fontSize = 11.sp,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(
+                        onClick = {
+                            val rowId = corruptDraftRowId
+                            corruptDraftMessage = null
+                            corruptDraftRowId = null
+                            if (rowId != null) {
+                                scope.launch { repository.discardAutoDraft(rowId) }
+                            }
+                        }
+                    ) {
+                        Text("Clear", color = AmberGold, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        }
         if (!isOnline) {
             Surface(
                 color = AmberGold.copy(alpha = 0.15f),
@@ -598,11 +865,22 @@ fun TextToVideoScreen(
             verticalAlignment = Alignment.CenterVertically
         ) {
             IconButton(
-                onClick = onBack,
+                onClick = {
+                    if (allowAutoSave && !isInitialProjectLoading && !isPipelineRunning && hasCheckedRecovery && recoverableTtvDraft == null && hasDirtyTtvEdits()) {
+                        val snapshot = currentProject
+                        scope.launch {
+                            repository.saveTextToVideoAutoDraft(snapshot, baselineSavedTimestampMs)
+                            onBack()
+                        }
+                    } else {
+                        onBack()
+                    }
+                },
                 modifier = Modifier
-                    .size(40.dp)
+                    .size(48.dp)
                     .clip(CircleShape)
                     .background(ObsidianCard)
+                    .testTag("ttv_back_button")
             ) {
                 Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = Color.White)
             }
@@ -799,6 +1077,7 @@ fun TextToVideoScreen(
                 TtvWorkspaceTab.SCRIPT -> ScriptTabContent(
                     project = currentProject,
                     templates = promptTemplates,
+                    onTitleChange = { currentProject = currentProject.copy(title = it) },
                     onPromptChange = { currentProject = currentProject.copy(rawPrompt = it) },
                     onCategorySelect = { currentProject = currentProject.copy(promptCategory = it) },
                     onTemplateSelect = { tmpl ->
@@ -830,11 +1109,23 @@ fun TextToVideoScreen(
                                     pipelineProgressPct = pct
                                 }
                                 scriptAnalysisData = analysis
-                                currentProject = currentProject.copy(
-                                    title = analysis.title,
+                                val updatedProject = currentProject.copy(
+                                    title = currentProject.title.ifBlank { analysis.title },
                                     scenes = analysis.scenes,
-                                    status = TtvProjectStatus.GENERATING_STORYBOARD
+                                    status = TtvProjectStatus.GENERATING_STORYBOARD,
+                                    updatedAt = System.currentTimeMillis()
                                 )
+                                currentProject = updatedProject
+                                when (val saveRes = repository.saveTextToVideoProject(updatedProject, clearMatchingAutoDraft = true)) {
+                                    is RepositoryResult.Success -> {
+                                        lastPersistedProject = updatedProject
+                                        lastAutosavedDraftProject = null
+                                        baselineSavedTimestampMs = saveRes.data.lastModifiedMs
+                                    }
+                                    is RepositoryResult.Error -> {
+                                        autosaveErrorMessage = saveRes.message
+                                    }
+                                }
                                 selectedTab = TtvWorkspaceTab.STORYBOARD
                                 Toast.makeText(context, "Storyboard Generated: ${analysis.scenes.size} Scenes", Toast.LENGTH_SHORT).show()
                             } catch (e: Exception) {
@@ -1542,8 +1833,22 @@ fun TextToVideoScreen(
             versionManager = versionManager,
             onDismiss = { showVersionHistoryDialog = false },
             onRestoreSnapshot = { snapshot ->
-                currentProject = versionManager.restoreSnapshot(snapshot)
-                Toast.makeText(context, "Restored ${snapshot.versionName}", Toast.LENGTH_SHORT).show()
+                val result = versionManager.restoreSnapshot(snapshot)
+                when (result) {
+                    is SnapshotResult.Success -> {
+                        val restored = result.data
+                        currentProject = restored
+                        scriptAnalysisData = if (restored.scenes.isNotEmpty()) {
+                            ttvEngine.buildScriptAnalysisSummary(restored)
+                        } else null
+                        assembledProjectData = null
+                        Toast.makeText(context, "Restored ${snapshot.versionName}", Toast.LENGTH_SHORT).show()
+                    }
+                    is SnapshotResult.Error -> {
+                        Toast.makeText(context, "Restore failed: ${result.message}", Toast.LENGTH_LONG).show()
+                    }
+                }
+                result
             }
         )
     }
@@ -1555,10 +1860,7 @@ fun TextToVideoScreen(
             onDismiss = { showQualityCheckDialog = false },
             onProceedToExport = {
                 showQualityCheckDialog = false
-                scope.launch {
-                    val data = assembledProjectData ?: ttvEngine.executeFullAutoEditPipeline(currentProject) { _, _, _ -> }.second
-                    onExportVideo(data)
-                }
+                validateAndExport(warningsAlreadyConfirmed = true)
             }
         )
     }
@@ -1678,10 +1980,7 @@ fun TextToVideoScreen(
             onDismiss = { showFinalCutReviewDialog = false },
             onProceedToExport = {
                 showFinalCutReviewDialog = false
-                scope.launch {
-                    val data = assembledProjectData ?: ttvEngine.executeFullAutoEditPipeline(currentProject) { _, _, _ -> }.second
-                    onExportVideo(data)
-                }
+                validateAndExport()
             }
         )
     }
@@ -1915,10 +2214,16 @@ fun TextToVideoScreen(
     }
 
     // 29. Crash / Interrupted Session Recovery Dialog
-    if (unfinishedProjectToRecover != null) {
-        val proj = unfinishedProjectToRecover!!
+    val pendingTtvRecovery = recoverableTtvDraft
+    if (pendingTtvRecovery != null) {
+        val proj = pendingTtvRecovery.project
         AlertDialog(
-            onDismissRequest = { unfinishedProjectToRecover = null },
+            onDismissRequest = { /* Require explicit restore or discard action */ },
+            properties = DialogProperties(usePlatformDefaultWidth = false),
+            modifier = Modifier
+                .widthIn(max = 420.dp)
+                .padding(horizontal = 24.dp)
+                .testTag("ttv_recovery_dialog"),
             title = {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(Icons.Default.Restore, contentDescription = null, tint = NeonCyan, modifier = Modifier.size(20.dp))
@@ -1927,8 +2232,13 @@ fun TextToVideoScreen(
                 }
             },
             text = {
+                val sceneInfo = if (proj.scenes.isNotEmpty()) {
+                    " with ${proj.scenes.size} scenes"
+                } else {
+                    " (unsaved prompt & setup)"
+                }
                 Text(
-                    "VisionCut AI recovered \"${proj.title}\" with ${proj.scenes.size} scenes from an interrupted session. Would you like to restore and continue?",
+                    "VisionCut AI recovered \"${proj.title.ifBlank { "Untitled AI Story" }}\"$sceneInfo from an interrupted session. Would you like to restore and continue?",
                     color = Color.White.copy(alpha = 0.85f),
                     fontSize = 13.sp
                 )
@@ -1937,17 +2247,85 @@ fun TextToVideoScreen(
                 Button(
                     onClick = {
                         currentProject = proj
-                        unfinishedProjectToRecover = null
+                        if (pendingTtvRecovery.isFromAutosaveDraftRow) {
+                            lastAutosavedDraftProject = proj
+                            baselineSavedTimestampMs = pendingTtvRecovery.savedProjectTimestampMs
+                        } else {
+                            lastPersistedProject = proj
+                            baselineSavedTimestampMs = pendingTtvRecovery.savedProjectTimestampMs
+                        }
+                        allowAutoSave = true
+                        if (proj.scenes.isNotEmpty()) {
+                            scriptAnalysisData = ttvEngine.buildScriptAnalysisSummary(proj)
+                        }
+                        recoverableTtvDraft = null
                         Toast.makeText(context, "Project restored successfully!", Toast.LENGTH_SHORT).show()
                     },
+                    modifier = Modifier.testTag("ttv_restore_draft_button"),
                     colors = ButtonDefaults.buttonColors(containerColor = NeonCyan, contentColor = Color.Black)
                 ) {
                     Text("RESTORE & CONTINUE", fontWeight = FontWeight.Bold)
                 }
             },
             dismissButton = {
-                TextButton(onClick = { unfinishedProjectToRecover = null }) {
-                    Text("START FRESH", color = Color.White.copy(alpha = 0.6f))
+                TextButton(
+                    onClick = {
+                        if (pendingTtvRecovery.isFromAutosaveDraftRow) {
+                            showDiscardDraftConfirm = true
+                        } else {
+                            recoverableTtvDraft = null
+                        }
+                    },
+                    modifier = Modifier.testTag("ttv_discard_draft_button")
+                ) {
+                    Text("START FRESH", color = Color.White.copy(alpha = 0.7f))
+                }
+            },
+            containerColor = ObsidianCard
+        )
+    }
+
+    if (showDiscardDraftConfirm && pendingTtvRecovery != null) {
+        AlertDialog(
+            onDismissRequest = { showDiscardDraftConfirm = false },
+            properties = DialogProperties(usePlatformDefaultWidth = false),
+            modifier = Modifier
+                .widthIn(max = 400.dp)
+                .padding(horizontal = 24.dp)
+                .testTag("ttv_discard_confirm_dialog"),
+            title = {
+                Text("Discard Autosaved Draft?", color = RoseRed, fontSize = 17.sp, fontWeight = FontWeight.Bold)
+            },
+            text = {
+                Text(
+                    "Discarding removes only the temporary autosaved draft. Any saved version of your story remains intact.",
+                    color = Color.White.copy(alpha = 0.85f),
+                    fontSize = 13.sp
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val rowId = pendingTtvRecovery.draftRowId
+                        showDiscardDraftConfirm = false
+                        recoverableTtvDraft = null
+                        if (rowId != null) {
+                            scope.launch {
+                                when (val res = repository.discardAutoDraft(rowId)) {
+                                    is RepositoryResult.Error -> autosaveErrorMessage = res.message
+                                    is RepositoryResult.Success -> autosaveErrorMessage = null
+                                }
+                            }
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = RoseRed)
+                ) {
+                    Text("Confirm Discard", color = Color.White, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                OutlinedButton(onClick = { showDiscardDraftConfirm = false }) {
+                    Text("Keep Draft", color = Color.White.copy(alpha = 0.75f))
                 }
             },
             containerColor = ObsidianCard
@@ -1962,6 +2340,7 @@ fun TextToVideoScreen(
 private fun ScriptTabContent(
     project: TextToVideoProject,
     templates: List<PromptTemplateItem>,
+    onTitleChange: (String) -> Unit,
     onPromptChange: (String) -> Unit,
     onCategorySelect: (VideoPromptCategory) -> Unit,
     onTemplateSelect: (PromptTemplateItem) -> Unit,
@@ -1987,6 +2366,27 @@ private fun ScriptTabContent(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
+        item {
+            Text("Project Title", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+            Spacer(modifier = Modifier.height(8.dp))
+            OutlinedTextField(
+                value = project.title,
+                onValueChange = onTitleChange,
+                singleLine = true,
+                placeholder = { Text("Enter project title...", color = Color.White.copy(alpha = 0.4f), fontSize = 13.sp) },
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedTextColor = Color.White,
+                    unfocusedTextColor = Color.White,
+                    focusedBorderColor = NeonCyan,
+                    unfocusedBorderColor = Color.White.copy(alpha = 0.15f)
+                ),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("ttv_project_title_input")
+            )
+        }
+
         item {
             Text("One-Tap Pro Templates", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Bold)
             Spacer(modifier = Modifier.height(8.dp))
@@ -2062,7 +2462,9 @@ private fun ScriptTabContent(
                 ),
                 shape = RoundedCornerShape(12.dp),
                 minLines = 4,
-                modifier = Modifier.fillMaxWidth()
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("ttv_prompt_input")
             )
         }
 

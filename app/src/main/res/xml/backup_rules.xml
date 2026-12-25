@@ -1,13 +1,21 @@
-<?xml version="1.0" encoding="utf-8"?><!--
-   Sample backup rules file; uncomment and customize as necessary.
-   See https://developer.android.com/guide/topics/data/autobackup
-   for details.
-   Note: This file is ignored for devices older than API 31
-   See https://developer.android.com/about/versions/12/backup-restore
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    Allow-list Auto Backup rules for Android 7.0–11 (API 24–30).
+    Android 12+ (API 31+) uses data_extraction_rules.xml instead.
+
+    Only verified user-created project data is included. Everything else is
+    excluded by default, including:
+    - sharedpref/visioncut_export_master_prefs.xml (transient export jobs)
+    - sharedpref/* (SDK and any future credential/session prefs)
+    - file/visioncut_demo_sample.mp4 (bundled demo asset)
+    - file/ttv_cache/ (regenerable Text-to-Video cache)
+    - external/Movies/ (local rendered/temp MP4 exports)
+    - external/Documents/VisionCutAI/Thumbnails/ (omitted to save 25 MB quota)
+    - cacheDir / externalCacheDir / noBackupFilesDir (excluded by Android OS)
 -->
 <full-backup-content>
-    <!--
-   <include domain="sharedpref" path="."/>
-   <exclude domain="sharedpref" path="device.xml"/>
--->
+    <include domain="database" path="visioncut_video_editor.db" />
+    <include domain="database" path="visioncut_video_editor.db-wal" />
+    <include domain="database" path="visioncut_video_editor.db-journal" />
+    <include domain="external" path="Documents/VisionCutAI/Projects/" />
 </full-backup-content>

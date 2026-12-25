@@ -1,6 +1,7 @@
 package com.example.moralstoryreel.data
 
 import com.example.BuildConfig
+import com.example.domain.SecretManager as CanonicalSecretManager
 
 object SecretManager {
     fun getGeminiApiKey(): String {
@@ -8,7 +9,6 @@ object SecretManager {
     }
 
     fun hasValidApiKey(): Boolean {
-        val key = getGeminiApiKey()
-        return key.isNotBlank() && key != "MY_GEMINI_API_KEY"
+        return !CanonicalSecretManager.isPlaceholder(getGeminiApiKey())
     }
 }

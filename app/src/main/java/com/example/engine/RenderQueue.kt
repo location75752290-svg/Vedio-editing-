@@ -15,7 +15,8 @@ data class RenderJob(
     val id: String = UUID.randomUUID().toString(),
     val title: String,
     val durationSeconds: Float = 10f,
-    val onComplete: (String) -> Unit = {}
+    val onComplete: (String) -> Unit = {},
+    val onError: (String) -> Unit = {}
 )
 
 data class RenderQueueStatus(
@@ -25,85 +26,38 @@ data class RenderQueueStatus(
     val progressPercent: Int = 0,
     val notificationText: String = "",
     val isRendering: Boolean = false,
-    val completedJobs: List<RenderJob> = emptyList()
+    val completedJobs: List<RenderJob> = emptyList(),
+    val rejectedJobs: List<RenderJob> = emptyList()
 )
 
 object RenderQueue {
-    private val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
     private val queue = ConcurrentLinkedQueue<RenderJob>()
 
     private val _status = MutableStateFlow(RenderQueueStatus())
     val status: StateFlow<RenderQueueStatus> = _status.asStateFlow()
 
-    private var totalJobCount = 0
-    private var processedJobCount = 0
-
+    /**
+     * Records a requested job honestly without fabricating render progress or fake MP4 URIs.
+     * Real video rendering uses Media3 Transformer via VideoEditorScreen / ExportMaster.
+     */
     fun add(job: RenderJob) {
+        val reason = "Background queue rendering is unavailable for '${job.title}'. Open a real video in the Video Editor to export with Media3."
         queue.add(job)
-        totalJobCount++
-        updateNotification()
-        if (!_status.value.isRendering) {
-            processNextJob()
-        }
-    }
-
-    private fun processNextJob() {
-        val nextJob = queue.poll()
-        if (nextJob == null) {
-            _status.value = _status.value.copy(
-                activeJob = null,
-                isRendering = false,
-                notificationText = if (processedJobCount > 0) "All background renders completed! ✅" else ""
-            )
-            return
-        }
-
-        processedJobCount++
-        val currentJobNum = processedJobCount
-        val total = totalJobCount
-
+        val updatedRejected = _status.value.rejectedJobs + job
         _status.value = _status.value.copy(
-            activeJob = nextJob,
-            activeJobIndex = currentJobNum,
-            totalJobs = total,
-            isRendering = true,
+            activeJob = null,
+            totalJobs = _status.value.totalJobs + 1,
             progressPercent = 0,
-            notificationText = "Job $currentJobNum/$total: ${nextJob.title} 0%"
+            isRendering = false,
+            notificationText = reason,
+            rejectedJobs = updatedRejected
         )
-
-        scope.launch {
-            for (p in 0..100 step 5) {
-                delay(120)
-                val notif = "Job $currentJobNum/$total: ${nextJob.title} $p%"
-                _status.value = _status.value.copy(
-                    progressPercent = p,
-                    notificationText = notif
-                )
-            }
-            val outputPath = "content://visioncut/render_${nextJob.title.lowercase().replace(" ", "_")}_${System.currentTimeMillis()}.mp4"
-            nextJob.onComplete(outputPath)
-
-            val updatedCompleted = _status.value.completedJobs + nextJob
-            _status.value = _status.value.copy(completedJobs = updatedCompleted)
-
-            // Process next background job in queue 1 by 1
-            processNextJob()
-        }
-    }
-
-    private fun updateNotification() {
-        if (!_status.value.isRendering && queue.isNotEmpty()) {
-            val pending = queue.size
-            _status.value = _status.value.copy(
-                notificationText = "$pending job(s) in render queue..."
-            )
-        }
+        queue.remove(job)
+        job.onError(reason)
     }
 
     fun clearQueue() {
         queue.clear()
-        totalJobCount = 0
-        processedJobCount = 0
         _status.value = RenderQueueStatus()
     }
 }

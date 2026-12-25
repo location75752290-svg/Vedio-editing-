@@ -12,6 +12,8 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
@@ -28,10 +30,14 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.domain.model.*
 import com.example.engine.*
 import com.example.ui.theme.*
 import kotlinx.coroutines.launch
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 enum class DirectorStudioTab(val title: String, val icon: @Composable () -> Unit) {
     BRIEF("Brief", { Icon(Icons.Default.Assignment, contentDescription = null, modifier = Modifier.size(16.dp)) }),
@@ -350,8 +356,24 @@ fun AIDirectorStudioScreen(
     }
 
     if (showSnapshotDialog) {
+        var savedSnapshots by remember(brief.id) { mutableStateOf<List<ProjectSnapshot>>(emptyList()) }
+        val dateFormat = remember { SimpleDateFormat("MMM d, HH:mm", Locale.getDefault()) }
+        var snapshotError by remember { mutableStateOf<String?>(null) }
+
+        LaunchedEffect(showSnapshotDialog, brief.id) {
+            when (val res = snapshotManager.getSnapshotsForProjectOnce(brief.id)) {
+                is SnapshotResult.Success -> savedSnapshots = res.data
+                is SnapshotResult.Error -> snapshotError = res.message
+            }
+        }
+
         AlertDialog(
             onDismissRequest = { showSnapshotDialog = false },
+            properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 24.dp)
+                .widthIn(max = 440.dp),
             title = { Text("Save Project Snapshot", color = Color.White, fontWeight = FontWeight.Bold) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -359,6 +381,7 @@ fun AIDirectorStudioScreen(
                     OutlinedTextField(
                         value = snapshotTitle,
                         onValueChange = { snapshotTitle = it },
+                        singleLine = true,
                         label = { Text("Snapshot Name") },
                         colors = OutlinedTextFieldDefaults.colors(
                             focusedBorderColor = NeonCyan,
@@ -366,26 +389,113 @@ fun AIDirectorStudioScreen(
                             focusedTextColor = Color.White,
                             unfocusedTextColor = Color.White
                         ),
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("director_snapshot_title_input")
                     )
+
+                    if (!snapshotError.isNullOrBlank()) {
+                        Text(
+                            text = snapshotError.orEmpty(),
+                            color = Color(0xFFFF5252),
+                            fontSize = 11.sp,
+                            modifier = Modifier.testTag("director_snapshot_error")
+                        )
+                    }
+
+                    if (savedSnapshots.isNotEmpty()) {
+                        Text("Saved Checkpoints", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = NeonCyan)
+                        Column(
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 180.dp)
+                                .verticalScroll(rememberScrollState())
+                                .testTag("director_snapshots_list")
+                        ) {
+                            savedSnapshots.forEach { snap ->
+                                key(snap.id) {
+                                    Card(
+                                        colors = CardDefaults.cardColors(containerColor = ObsidianBackground),
+                                        shape = RoundedCornerShape(8.dp),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                                                Text(snap.title, color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                                Text(
+                                                    "${dateFormat.format(Date(snap.timestamp))} • ${snap.sceneCount} Scenes",
+                                                    color = TextSecondary,
+                                                    fontSize = 10.sp
+                                                )
+                                            }
+                                            TextButton(
+                                                onClick = {
+                                                    scope.launch {
+                                                        when (val restoreRes = snapshotManager.restoreDirectorSnapshot(snap.id)) {
+                                                            is SnapshotResult.Success -> {
+                                                                val restored = restoreRes.data
+                                                                brief = restored.brief
+                                                                characters = restored.characters
+                                                                storyboardPlan = restored.storyboardPlan
+                                                                isStyleLocked = restored.isStyleLocked
+                                                                snapshotError = null
+                                                                showSnapshotDialog = false
+                                                                snackbarHostState.showSnackbar("Restored snapshot '${snap.title}'")
+                                                            }
+                                                            is SnapshotResult.Error -> {
+                                                                snapshotError = "Restore failed: ${restoreRes.message}"
+                                                                snackbarHostState.showSnackbar("Restore failed: ${restoreRes.message}")
+                                                            }
+                                                        }
+                                                    }
+                                                },
+                                                modifier = Modifier.testTag("director_restore_snapshot_${snap.id}")
+                                            ) {
+                                                Text("Restore", color = NeonCyan, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             },
             confirmButton = {
                 Button(
                     onClick = {
                         scope.launch {
-                            snapshotManager.saveSnapshot(
-                                projectId = brief.id,
-                                title = snapshotTitle.ifBlank { "Snapshot ${System.currentTimeMillis()}" },
-                                description = "Checkpoint for ${brief.projectTitle}",
-                                sceneCount = storyboardPlan.sceneList.size,
-                                stateJson = "{}"
-                            )
-                            showSnapshotDialog = false
-                            snackbarHostState.showSnackbar("Snapshot saved safely")
+                            when (
+                                val saveRes = snapshotManager.saveDirectorSnapshot(
+                                    brief = brief,
+                                    characters = characters,
+                                    storyboardPlan = storyboardPlan,
+                                    isStyleLocked = isStyleLocked,
+                                    title = snapshotTitle.ifBlank { "Snapshot ${System.currentTimeMillis()}" },
+                                    description = "Checkpoint for ${brief.projectTitle}"
+                                )
+                            ) {
+                                is SnapshotResult.Success -> {
+                                    snapshotError = null
+                                    showSnapshotDialog = false
+                                    snackbarHostState.showSnackbar("Snapshot '${saveRes.data.title}' saved safely")
+                                }
+                                is SnapshotResult.Error -> {
+                                    snapshotError = saveRes.message
+                                    snackbarHostState.showSnackbar("Snapshot failed: ${saveRes.message}")
+                                }
+                            }
                         }
                     },
-                    colors = ButtonDefaults.buttonColors(containerColor = NeonCyan, contentColor = Color.Black)
+                    colors = ButtonDefaults.buttonColors(containerColor = NeonCyan, contentColor = Color.Black),
+                    modifier = Modifier.testTag("director_snapshot_save_confirm")
                 ) {
                     Text("Save", fontWeight = FontWeight.Bold)
                 }
@@ -995,8 +1105,8 @@ private fun DirectorQualityAuditSection(
                     AuditCheckItem("Scene Continuity & Jump Cuts", if (warnings.none { it.category == "Camera Movement" }) QualityStatus.PASS else QualityStatus.WARNING)
                     AuditCheckItem("Wardrobe & Character Identity", if (warnings.none { it.category == "Character Clothing" }) QualityStatus.PASS else QualityStatus.WARNING)
                     AuditCheckItem("Narration Timing & Audio Safe", if (warnings.none { it.category == "Timing" }) QualityStatus.PASS else QualityStatus.WARNING)
-                    AuditCheckItem("Broadcast Safe Zones (-14 LUFS)", QualityStatus.PASS)
-                    AuditCheckItem("Codec & Container Compatibility", QualityStatus.PASS)
+                    AuditCheckItem("Broadcast Safe Zones / -14 LUFS (Not Verified)", QualityStatus.WARNING)
+                    AuditCheckItem("Codec & Container (Verified on Export)", QualityStatus.WARNING)
                 }
             }
         }

@@ -120,16 +120,21 @@ import com.example.ui.theme.RadiantPink
 import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.text.style.TextOverflow
+import coil.compose.AsyncImage
+import com.example.domain.repository.ProjectSourceType
+import com.example.domain.repository.UnifiedProjectRecord
+import com.example.domain.repository.VisionCutRepository
+import com.example.engine.MediaUriManager
+import com.example.engine.ProjectFileManager
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.util.Locale
 
 data class AspectRatioItem(val label: String, val ratioText: String)
-
-data class RecentProjectData(
-    val title: String,
-    val duration: String,
-    val resolution: String,
-    val date: String,
-    val imageRes: Int
-)
 
 data class AiToolPreviewData(
     val name: String,
@@ -142,6 +147,7 @@ data class AiToolPreviewData(
 fun HomeScreen(
     onNewProjectClick: () -> Unit,
     onOpenProjectFile: () -> Unit = {},
+    onOpenUnifiedProject: ((UnifiedProjectRecord) -> Unit)? = null,
     onLoadVcpProject: (com.example.domain.model.VisionCutProjectData) -> Unit = {},
     onNavigateToTemplates: () -> Unit,
     onNavigateToAiTools: () -> Unit,
@@ -166,16 +172,57 @@ fun HomeScreen(
     onNavigateToAIDirector: () -> Unit = {},
     onNavigateToCharacterBible: () -> Unit = {},
     onNavigateToBasicEditor: () -> Unit = {},
+    repository: VisionCutRepository? = null,
     modifier: Modifier = Modifier
 ) {
     val context = androidx.compose.ui.platform.LocalContext.current
+    val repo = remember(repository, context) { repository ?: VisionCutRepository(context) }
     var homeModeTab by remember { mutableStateOf("Video") } // "Video" | "Photo"
     var selectedAspectRatio by remember { mutableStateOf("9:16") }
     var showProjectSheet by remember { mutableStateOf(false) }
-    var vcpProjectsList by remember { mutableStateOf<List<com.example.domain.model.VisionCutProjectData>>(emptyList()) }
+    var recentUnifiedProjects by remember { mutableStateOf<List<UnifiedProjectRecord>>(emptyList()) }
+    var recentMissingMediaMap by remember { mutableStateOf<Map<String, Boolean>>(emptyMap()) }
 
-    androidx.compose.runtime.LaunchedEffect(Unit) {
-        vcpProjectsList = com.example.engine.ProjectFileManager.createDemoProjectsIfEmpty(context)
+    LaunchedEffect(repo) {
+        repo.observeAllProjects(includeAutoSavedDrafts = false)
+            .catch { /* keep current empty/safe list on error */ }
+            .collect { records ->
+                recentUnifiedProjects = records.sortedByDescending { it.lastModifiedMs }
+            }
+    }
+
+    LaunchedEffect(recentUnifiedProjects) {
+        val topRecent = recentUnifiedProjects.take(10)
+        if (topRecent.isEmpty()) {
+            recentMissingMediaMap = emptyMap()
+            return@LaunchedEffect
+        }
+        recentMissingMediaMap = withContext(Dispatchers.IO) {
+            topRecent.associate { record ->
+                val missing = when (record.primarySource) {
+                    ProjectSourceType.VCP_FILE -> {
+                        record.videoUri.isBlank() || !MediaUriManager.validateMediaUri(context, record.videoUri).isAccessible
+                    }
+                    ProjectSourceType.TEXT_TO_VIDEO -> {
+                        record.videoUri.isNotBlank() && !MediaUriManager.validateMediaUri(context, record.videoUri).isAccessible
+                    }
+                    ProjectSourceType.ROOM_PROJECT -> {
+                        record.videoUri.isNotBlank() && !MediaUriManager.validateMediaUri(context, record.videoUri).isAccessible
+                    }
+                }
+                record.id to missing
+            }
+        }
+    }
+
+    fun openRecentRecord(record: UnifiedProjectRecord) {
+        if (onOpenUnifiedProject != null) {
+            onOpenUnifiedProject(record)
+        } else if (record.vcpProject != null) {
+            onLoadVcpProject(record.vcpProject)
+        } else {
+            onNavigateToProjects()
+        }
     }
 
     val aspectRatios = listOf(
@@ -183,30 +230,6 @@ fun HomeScreen(
         AspectRatioItem("YouTube", "16:9"),
         AspectRatioItem("Square", "1:1"),
         AspectRatioItem("Post", "4:5")
-    )
-
-    val recentProjects = listOf(
-        RecentProjectData(
-            title = "Cyberpunk Neo City Vlog",
-            duration = "02:45",
-            resolution = "4K 60fps",
-            date = "2 hours ago",
-            imageRes = R.drawable.thumb_cyberpunk_1785491147932
-        ),
-        RecentProjectData(
-            title = "Golden Hour Cinematic Reel",
-            duration = "00:58",
-            resolution = "4K HDR",
-            date = "Yesterday",
-            imageRes = R.drawable.thumb_sunset_1785491163192
-        ),
-        RecentProjectData(
-            title = "AI Voiceover Promo Video",
-            duration = "01:12",
-            resolution = "1080p",
-            date = "3 days ago",
-            imageRes = R.drawable.thumb_cyberpunk_1785491147932
-        )
     )
 
     val aiToolsPreviews = listOf(
@@ -860,7 +883,7 @@ fun HomeScreen(
 
                         Spacer(modifier = Modifier.height(14.dp))
 
-                        // Cloud Sync Indicator & Recent Project Shortcut
+                        // Local Studio Indicator & Latest Project Shortcut
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
@@ -869,24 +892,31 @@ fun HomeScreen(
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Icon(
                                     imageVector = Icons.Default.CloudDone,
-                                    contentDescription = "Cloud Sync",
+                                    contentDescription = "Local Studio",
                                     tint = ElectricBlue,
                                     modifier = Modifier.size(14.dp)
                                 )
                                 Text(
-                                    text = " Cloud Sync Active • 12.4 GB",
+                                    text = if (recentUnifiedProjects.isEmpty()) {
+                                        " On-Device Studio"
+                                    } else {
+                                        " ${recentUnifiedProjects.size} Saved Projects"
+                                    },
                                     color = TextMuted,
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.Medium
                                 )
                             }
 
-                            // Recent Shortcut Button
+                            val latestProject = recentUnifiedProjects.firstOrNull()
                             Box(
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(10.dp))
                                     .background(CharcoalSurfaceVariant.copy(alpha = 0.8f))
-                                    .clickable { onNewProjectClick() }
+                                    .clickable {
+                                        if (latestProject != null) openRecentRecord(latestProject)
+                                        else onOpenVideoPicker()
+                                    }
                                     .padding(horizontal = 10.dp, vertical = 4.dp)
                             ) {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -897,10 +927,12 @@ fun HomeScreen(
                                         modifier = Modifier.size(12.dp)
                                     )
                                     Text(
-                                        text = " Resume: Cyberpunk Vlog",
+                                        text = if (latestProject != null) " Resume: ${latestProject.title}" else " Import Video",
                                         color = TextSecondary,
                                         fontSize = 11.sp,
-                                        fontWeight = FontWeight.SemiBold
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                 }
                             }
@@ -1535,7 +1567,7 @@ fun HomeScreen(
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Text(
-                                        text = "+3",
+                                        text = "${recentUnifiedProjects.size}",
                                         color = TextPrimary,
                                         fontSize = 10.sp,
                                         fontWeight = FontWeight.Bold
@@ -1551,7 +1583,7 @@ fun HomeScreen(
                                     .padding(horizontal = 8.dp, vertical = 3.dp)
                             ) {
                                 Text(
-                                    text = "3 DRAFTS",
+                                    text = "${recentUnifiedProjects.size} SAVED",
                                     color = TextMuted,
                                     fontSize = 9.sp,
                                     fontWeight = FontWeight.Bold
@@ -2017,16 +2049,31 @@ fun HomeScreen(
 
         Spacer(modifier = Modifier.height(14.dp))
 
-        LazyRow(
-            contentPadding = PaddingValues(horizontal = 20.dp),
-            horizontalArrangement = Arrangement.spacedBy(14.dp)
-        ) {
-            if (vcpProjectsList.isNotEmpty()) {
-                items(vcpProjectsList) { vcpProj ->
+        if (recentUnifiedProjects.isNotEmpty()) {
+            LazyRow(
+                contentPadding = PaddingValues(horizontal = 20.dp),
+                horizontalArrangement = Arrangement.spacedBy(14.dp),
+                modifier = Modifier.testTag("home_recent_projects_row")
+            ) {
+                items(recentUnifiedProjects.take(10), key = { it.id }) { project ->
+                    val isMediaMissing = recentMissingMediaMap[project.id] == true
+                    val thumbModel = remember(project.thumbnailPath) {
+                        val raw = project.thumbnailPath.trim()
+                        when {
+                            raw.isBlank() -> null
+                            raw.contains("://") -> raw
+                            else -> {
+                                val file = File(raw)
+                                if (file.exists() && file.isFile && file.length() > 0L) file else null
+                            }
+                        }
+                    }
+
                     GlassCard(
                         modifier = Modifier
                             .width(220.dp)
-                            .clickable { onLoadVcpProject(vcpProj) },
+                            .testTag("home_recent_project_${project.id}")
+                            .clickable { openRecentRecord(project) },
                         shape = RoundedCornerShape(20.dp)
                     ) {
                         Column {
@@ -2034,16 +2081,32 @@ fun HomeScreen(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .height(125.dp)
-                            ) {
-                                Image(
-                                    painter = painterResource(
-                                        id = if (vcpProj.id.contains("sunset")) R.drawable.thumb_sunset_1785491163192 else R.drawable.thumb_cyberpunk_1785491147932
+                                    .background(
+                                        Brush.linearGradient(
+                                            listOf(CharcoalSurfaceVariant, DeepPurple.copy(alpha = 0.4f))
+                                        )
                                     ),
-                                    contentDescription = vcpProj.name,
-                                    contentScale = ContentScale.Crop,
-                                    modifier = Modifier.fillMaxSize()
-                                )
-                                // Play Overlay Button
+                                contentAlignment = Alignment.Center
+                            ) {
+                                if (thumbModel != null) {
+                                    AsyncImage(
+                                        model = thumbModel,
+                                        contentDescription = project.title,
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                } else {
+                                    Icon(
+                                        imageVector = if (project.primarySource == ProjectSourceType.TEXT_TO_VIDEO) {
+                                            Icons.Default.AutoAwesome
+                                        } else {
+                                            Icons.Default.MovieFilter
+                                        },
+                                        contentDescription = project.title,
+                                        tint = TextSecondary,
+                                        modifier = Modifier.size(30.dp)
+                                    )
+                                }
                                 Box(
                                     modifier = Modifier
                                         .align(Alignment.Center)
@@ -2054,126 +2117,65 @@ fun HomeScreen(
                                 ) {
                                     Icon(
                                         imageVector = Icons.Default.PlayArrow,
-                                        contentDescription = "Play",
+                                        contentDescription = "Open project",
                                         tint = TextPrimary,
                                         modifier = Modifier.size(20.dp)
                                     )
                                 }
-                                // .vcp Badge
+                                // Source Badge
+                                val sourceBadge = when (project.primarySource) {
+                                    ProjectSourceType.VCP_FILE -> ".VCP"
+                                    ProjectSourceType.TEXT_TO_VIDEO -> "AI STUDIO"
+                                    ProjectSourceType.ROOM_PROJECT -> "TIMELINE"
+                                }
                                 Box(
                                     modifier = Modifier
                                         .align(Alignment.TopStart)
                                         .padding(8.dp)
                                         .clip(RoundedCornerShape(6.dp))
-                                        .background(ElectricBlue)
+                                        .background(
+                                            when (project.primarySource) {
+                                                ProjectSourceType.VCP_FILE -> ElectricBlue
+                                                ProjectSourceType.TEXT_TO_VIDEO -> RadiantPink
+                                                ProjectSourceType.ROOM_PROJECT -> NeonIndigo
+                                            }
+                                        )
                                         .padding(horizontal = 6.dp, vertical = 2.dp)
                                 ) {
                                     Text(
-                                        text = ".VCP",
+                                        text = sourceBadge,
                                         color = TextPrimary,
                                         fontSize = 9.sp,
                                         fontWeight = FontWeight.Bold
                                     )
                                 }
-                                // Duration Pill
-                                Box(
-                                    modifier = Modifier
-                                        .align(Alignment.BottomEnd)
-                                        .padding(8.dp)
-                                        .clip(RoundedCornerShape(6.dp))
-                                        .background(Color.Black.copy(alpha = 0.75f))
-                                        .padding(horizontal = 6.dp, vertical = 2.dp)
-                                ) {
-                                    val sec = (vcpProj.videoDurationMs / 1000)
-                                    Text(
-                                        text = String.format("%02d:%02d", sec / 60, sec % 60),
-                                        color = TextPrimary,
-                                        fontSize = 10.sp,
-                                        fontWeight = FontWeight.Medium
-                                    )
+                                // Duration / Scene count Pill
+                                val pillText = when {
+                                    project.durationMs > 0L -> {
+                                        val sec = (project.durationMs / 1000L).coerceAtLeast(1L)
+                                        String.format(Locale.US, "%02d:%02d", sec / 60L, sec % 60L)
+                                    }
+                                    project.primarySource == ProjectSourceType.TEXT_TO_VIDEO && project.sceneCount > 0 -> {
+                                        "${project.sceneCount} scenes"
+                                    }
+                                    else -> null
                                 }
-                            }
-
-                            Column(modifier = Modifier.padding(12.dp)) {
-                                Text(
-                                    text = vcpProj.name,
-                                    color = TextPrimary,
-                                    fontSize = 14.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    maxLines = 1
-                                )
-                                Spacer(modifier = Modifier.height(4.dp))
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween
-                                ) {
-                                    Text(
-                                        text = "${vcpProj.speed}x Speed",
-                                        color = NeonIndigo,
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.SemiBold
-                                    )
-                                    Text(
-                                        text = com.example.engine.ProjectFileManager.formatLastEditedTime(vcpProj.lastModifiedMs),
-                                        color = TextMuted,
-                                        fontSize = 11.sp
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            } else {
-                items(recentProjects) { project ->
-                    GlassCard(
-                        modifier = Modifier
-                            .width(220.dp)
-                            .clickable { onOpenDemoVideo() },
-                        shape = RoundedCornerShape(20.dp)
-                    ) {
-                        Column {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(125.dp)
-                            ) {
-                                Image(
-                                    painter = painterResource(id = project.imageRes),
-                                    contentDescription = project.title,
-                                    contentScale = ContentScale.Crop,
-                                    modifier = Modifier.fillMaxSize()
-                                )
-                                // Play Overlay Button
-                                Box(
-                                    modifier = Modifier
-                                        .align(Alignment.Center)
-                                        .size(36.dp)
-                                        .clip(CircleShape)
-                                        .background(CharcoalSurface.copy(alpha = 0.8f)),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.PlayArrow,
-                                        contentDescription = "Play",
-                                        tint = TextPrimary,
-                                        modifier = Modifier.size(20.dp)
-                                    )
-                                }
-                                // Duration Pill
-                                Box(
-                                    modifier = Modifier
-                                        .align(Alignment.BottomEnd)
-                                        .padding(8.dp)
-                                        .clip(RoundedCornerShape(6.dp))
-                                        .background(Color.Black.copy(alpha = 0.75f))
-                                        .padding(horizontal = 6.dp, vertical = 2.dp)
-                                ) {
-                                    Text(
-                                        text = project.duration,
-                                        color = TextPrimary,
-                                        fontSize = 10.sp,
-                                        fontWeight = FontWeight.Medium
-                                    )
+                                if (pillText != null) {
+                                    Box(
+                                        modifier = Modifier
+                                            .align(Alignment.BottomEnd)
+                                            .padding(8.dp)
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .background(Color.Black.copy(alpha = 0.75f))
+                                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                                    ) {
+                                        Text(
+                                            text = pillText,
+                                            color = TextPrimary,
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Medium
+                                        )
+                                    }
                                 }
                             }
 
@@ -2183,27 +2185,73 @@ fun HomeScreen(
                                     color = TextPrimary,
                                     fontSize = 14.sp,
                                     fontWeight = FontWeight.Bold,
-                                    maxLines = 1
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                                 Spacer(modifier = Modifier.height(4.dp))
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Text(
-                                        text = project.resolution,
-                                        color = NeonIndigo,
+                                        text = when {
+                                            isMediaMissing -> "Missing Media"
+                                            project.primarySource == ProjectSourceType.VCP_FILE -> "${project.vcpProject?.speed ?: 1f}x Speed"
+                                            project.primarySource == ProjectSourceType.TEXT_TO_VIDEO -> "Text-to-Video"
+                                            else -> "Timeline Draft"
+                                        },
+                                        color = if (isMediaMissing) Color(0xFFFFB74D) else NeonIndigo,
                                         fontSize = 11.sp,
                                         fontWeight = FontWeight.SemiBold
                                     )
                                     Text(
-                                        text = project.date,
+                                        text = ProjectFileManager.formatLastEditedTime(project.lastModifiedMs),
                                         color = TextMuted,
                                         fontSize = 11.sp
                                     )
                                 }
                             }
                         }
+                    }
+                }
+            }
+        } else {
+            GlassCard(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp)
+                    .testTag("home_recent_empty_state"),
+                shape = RoundedCornerShape(20.dp)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "No Recent Projects",
+                            color = TextPrimary,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = "Import a video or open a .vcp project file to start editing.",
+                            color = TextSecondary,
+                            fontSize = 12.sp
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Button(
+                        onClick = onOpenVideoPicker,
+                        colors = ButtonDefaults.buttonColors(containerColor = ElectricBlue),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Text("Import", color = TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.Bold)
                     }
                 }
             }

@@ -43,6 +43,8 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -64,6 +66,7 @@ import androidx.compose.ui.unit.sp
 import com.example.domain.db.AppDatabase
 import com.example.domain.db.VideoGenerationJobEntity
 import com.example.domain.model.JobStatus
+import com.example.engine.GenerationJobScheduler
 import kotlinx.coroutines.launch
 
 private val ObsidianBg = Color(0xFF0A0A0E)
@@ -86,12 +89,17 @@ enum class QueueFilter(val label: String) {
 fun GenerationQueueScreen(
     onBack: () -> Unit,
     onOpenScene: (sceneId: String) -> Unit = {},
+    scheduler: GenerationJobScheduler? = null,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val database = remember { AppDatabase.getDatabase(context) }
-    val jobDao = remember { database.videoGenerationJobDao() }
+    val snackbarHostState = remember { SnackbarHostState() }
+    val database = remember(context) { AppDatabase.getDatabase(context) }
+    val jobDao = remember(database) { database.videoGenerationJobDao() }
+    val jobScheduler = remember(scheduler, context, database) {
+        scheduler ?: GenerationJobScheduler(context, database = database)
+    }
 
     val allJobs by jobDao.getAllJobs().collectAsState(initial = emptyList())
     var selectedFilter by remember { mutableStateOf(QueueFilter.ALL) }
@@ -100,15 +108,18 @@ fun GenerationQueueScreen(
         when (selectedFilter) {
             QueueFilter.ALL -> allJobs
             QueueFilter.ACTIVE -> allJobs.filter {
-                it.status in listOf("QUEUED", "SUBMITTED", "PROCESSING", "DOWNLOADING", "VALIDATING")
+                it.status in GenerationJobScheduler.ACTIVE_STATUS_NAMES
             }
-            QueueFilter.COMPLETED -> allJobs.filter { it.status == "COMPLETED" }
-            QueueFilter.FAILED -> allJobs.filter { it.status == "FAILED" || it.status == "CANCELLED" }
+            QueueFilter.COMPLETED -> allJobs.filter { it.status == JobStatus.COMPLETED.name }
+            QueueFilter.FAILED -> allJobs.filter {
+                it.status == JobStatus.FAILED.name || it.status == JobStatus.CANCELLED.name
+            }
         }
     }
 
     Scaffold(
         containerColor = ObsidianBg,
+        snackbarHost = { SnackbarHost(snackbarHostState) },
         modifier = modifier
             .fillMaxSize()
             .statusBarsPadding()
@@ -255,12 +266,22 @@ fun GenerationQueueScreen(
                             job = job,
                             onCancel = {
                                 scope.launch {
-                                    jobDao.updateJobProgress(job.jobId, "CANCELLED", job.progress)
+                                    val res = jobScheduler.cancelJob(job.jobId)
+                                    if (res.isFailure) {
+                                        snackbarHostState.showSnackbar(
+                                            res.exceptionOrNull()?.message ?: "Unable to cancel job."
+                                        )
+                                    }
                                 }
                             },
                             onRetry = {
                                 scope.launch {
-                                    jobDao.updateJobProgress(job.jobId, "QUEUED", 0f)
+                                    val res = jobScheduler.retryJob(job.jobId)
+                                    if (res.isFailure) {
+                                        snackbarHostState.showSnackbar(
+                                            res.exceptionOrNull()?.message ?: "Unable to retry job."
+                                        )
+                                    }
                                 }
                             },
                             onOpenScene = { onOpenScene(job.sceneId) }
@@ -359,13 +380,14 @@ fun JobItemCard(
                 )
 
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    if (job.status in listOf("PROCESSING", "QUEUED", "SUBMITTED")) {
+                    if (job.status in GenerationJobScheduler.ACTIVE_STATUS_NAMES) {
                         OutlinedButton(
                             onClick = onCancel,
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                             shape = RoundedCornerShape(8.dp),
                             border = androidx.compose.foundation.BorderStroke(1.dp, RoseRed.copy(alpha = 0.7f)),
-                            colors = ButtonDefaults.outlinedButtonColors(contentColor = RoseRed)
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = RoseRed),
+                            modifier = Modifier.testTag("cancel_job_${job.jobId}")
                         ) {
                             Text("Cancel", fontSize = 11.sp)
                         }
@@ -376,7 +398,8 @@ fun JobItemCard(
                             onClick = onRetry,
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                             shape = RoundedCornerShape(8.dp),
-                            colors = ButtonDefaults.buttonColors(containerColor = NeonCyan, contentColor = Color.Black)
+                            colors = ButtonDefaults.buttonColors(containerColor = NeonCyan, contentColor = Color.Black),
+                            modifier = Modifier.testTag("retry_job_${job.jobId}")
                         ) {
                             Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(12.dp))
                             Spacer(modifier = Modifier.width(4.dp))
@@ -401,7 +424,8 @@ fun JobItemCard(
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
                         shape = RoundedCornerShape(8.dp),
                         border = androidx.compose.foundation.BorderStroke(1.dp, Color.White.copy(alpha = 0.2f)),
-                        colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White.copy(alpha = 0.8f))
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White.copy(alpha = 0.8f)),
+                        modifier = Modifier.testTag("diagnostics_job_${job.jobId}")
                     ) {
                         Text("Diagnostics", fontSize = 10.sp)
                     }
@@ -446,15 +470,19 @@ fun JobItemCard(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     DiagnosticItem("Provider", job.provider)
-                    DiagnosticItem("Model", "veo-2.0-generate-001")
                     DiagnosticItem("Job ID", job.jobId)
+                    DiagnosticItem("Project ID", job.projectId.ifBlank { "None" })
+                    DiagnosticItem("Scene ID", job.sceneId.ifBlank { "None" })
                     DiagnosticItem("Status", job.status)
+                    DiagnosticItem("Retries", job.retryCount.toString())
                     DiagnosticItem("Submitted At", java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.US).format(java.util.Date(job.submittedAt)))
-                    DiagnosticItem("Local Asset", job.localAssetPath ?: "Pending / In Memory")
-                    if (job.status == "COMPLETED") {
-                        DiagnosticItem("Codec", "H.264 (AVC) / AAC")
-                        DiagnosticItem("Container", "MPEG-4 (.mp4)")
-                        DiagnosticItem("Validation", "PASSED (VideoAssetValidator)")
+                    DiagnosticItem("Remote Handle", if (job.remoteResultUrl.isNullOrBlank()) "Not assigned" else job.remoteResultUrl!!.take(32))
+                    DiagnosticItem("Local Asset", job.localAssetPath ?: "Not saved")
+                    if (!job.errorCode.isNullOrBlank()) {
+                        DiagnosticItem("Error Code", job.errorCode!!)
+                    }
+                    if (!job.errorMessage.isNullOrBlank()) {
+                        DiagnosticItem("Details", job.errorMessage!!)
                     }
                     Text(
                         "Security Guarantee: No API keys, secret headers, or tokens are displayed or logged.",

@@ -76,23 +76,44 @@ class VisionCutEngineViewModel(application: Application) : AndroidViewModel(appl
 
     fun refreshSavedVcpProjects() {
         viewModelScope.launch {
-            val projects = com.example.engine.ProjectFileManager.createDemoProjectsIfEmpty(getApplication())
-            _savedVcpProjects.value = projects
+            when (val result = repository.listVcpProjects()) {
+                is com.example.domain.repository.RepositoryResult.Success -> {
+                    _savedVcpProjects.value = result.data
+                }
+                is com.example.domain.repository.RepositoryResult.Error -> {
+                    android.util.Log.w("VisionCutViewModel", "Failed to load .vcp projects: ${result.message}", result.cause)
+                }
+            }
         }
     }
 
     fun saveVcpProject(projectData: com.example.domain.model.VisionCutProjectData, onComplete: ((java.io.File) -> Unit)? = null) {
         viewModelScope.launch {
-            val file = com.example.engine.ProjectFileManager.saveProject(getApplication(), projectData)
-            refreshSavedVcpProjects()
-            onComplete?.invoke(file)
+            when (val result = repository.saveVcpProject(projectData)) {
+                is com.example.domain.repository.RepositoryResult.Success -> {
+                    refreshSavedVcpProjects()
+                    val savedPath = result.data.filePath
+                    if (savedPath.isNotBlank()) {
+                        onComplete?.invoke(java.io.File(savedPath))
+                    }
+                }
+                is com.example.domain.repository.RepositoryResult.Error -> {
+                    android.util.Log.w("VisionCutViewModel", "Failed to save .vcp project: ${result.message}", result.cause)
+                }
+            }
         }
     }
 
     fun deleteVcpProject(projectData: com.example.domain.model.VisionCutProjectData) {
         viewModelScope.launch {
-            com.example.engine.ProjectFileManager.deleteProject(getApplication(), projectData)
-            refreshSavedVcpProjects()
+            when (val result = repository.deleteProject(projectData.id)) {
+                is com.example.domain.repository.RepositoryResult.Success -> {
+                    refreshSavedVcpProjects()
+                }
+                is com.example.domain.repository.RepositoryResult.Error -> {
+                    android.util.Log.w("VisionCutViewModel", "Failed to delete .vcp project: ${result.message}", result.cause)
+                }
+            }
         }
     }
 
@@ -169,7 +190,14 @@ class VisionCutEngineViewModel(application: Application) : AndroidViewModel(appl
     fun importMedia(trackType: TrackType, name: String, uri: String = "") {
         engine.importClip(trackType, name, uri)
         viewModelScope.launch {
-            repository.importMediaItem(name, uri, trackType.name, 15000L, 25_000_000L)
+            val parsedUri = if (uri.isNotBlank()) android.net.Uri.parse(uri) else null
+            val meta = if (parsedUri != null) {
+                com.example.engine.MediaUriManager.probeMediaMetadata(getApplication(), parsedUri)
+            } else null
+            val resolvedName = name.ifBlank { meta?.displayName ?: "Imported Media" }
+            val resolvedDurationMs = meta?.durationMs ?: 0L
+            val resolvedSizeBytes = meta?.sizeBytes ?: 0L
+            repository.importMediaItem(resolvedName, uri, trackType.name, resolvedDurationMs, resolvedSizeBytes)
         }
     }
 
@@ -293,9 +321,18 @@ class VisionCutEngineViewModel(application: Application) : AndroidViewModel(appl
     }
 
     // --- PERSISTENCE & EXPORT ---
-    fun autoSaveCurrentProject(title: String, durationSec: Float, clipsJson: String) {
+    fun autoSaveCurrentProject(
+        title: String,
+        durationSec: Float,
+        clipsJson: String,
+        projectId: String = ""
+    ) {
         viewModelScope.launch {
-            repository.saveProjectAutoDraft(title, durationSec, clipsJson)
+            if (projectId.isNotBlank()) {
+                repository.saveProjectAutoDraft(title, durationSec, clipsJson, projectId)
+            } else {
+                repository.saveProjectAutoDraft(title, durationSec, clipsJson)
+            }
         }
     }
 
@@ -358,13 +395,9 @@ class VisionCutEngineViewModel(application: Application) : AndroidViewModel(appl
     }
 
     fun startExport(platform: SharePlatform, resolution: String, framerate: String, durationSec: Float) {
-        viewModelScope.launch {
-            mediaCodecExporter.renderAndExportVideo("VisionCut Project", platform, resolution, framerate, durationSec).collect { renderProgress ->
-                renderProgress.completedRecord?.let { record ->
-                    repository.recordExport(record)
-                }
-            }
-        }
+        engine.resetState()
+        _aiGenerationResult.value =
+            "Export unavailable here: open a real video in Video Editor to render with Media3 Transformer ($resolution @ $framerate for ${platform.title})."
     }
 
     fun dismissProcessing() {

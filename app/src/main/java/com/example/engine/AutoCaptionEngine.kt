@@ -184,12 +184,12 @@ object AutoCaptionEngine {
     }
 
     /**
-     * Exports SRT file to Downloads/VisionCutAI folder
+     * Exports SRT file to Downloads/StoryForge folder
      */
     suspend fun exportSrtFile(
         context: Context,
         captions: List<CaptionItem>,
-        baseFileName: String = "VisionCut_Subtitles"
+        baseFileName: String = "StoryForge_Subtitles"
     ): Uri? = withContext(Dispatchers.IO) {
         try {
             val srtContent = formatToSrt(captions)
@@ -199,7 +199,7 @@ object AutoCaptionEngine {
                 put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
                 put(MediaStore.MediaColumns.MIME_TYPE, "application/x-subrip")
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/VisionCutAI")
+                    put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/StoryForge")
                     put(MediaStore.MediaColumns.IS_PENDING, 1)
                 }
             }
@@ -229,7 +229,39 @@ object AutoCaptionEngine {
     }
 
     /**
-     * Renders high-quality burning bitmap overlay of active captions for Media3 Transformer
+     * Computes a compact cache key representing the visual state of captions at [currentMs].
+     * Returns null when no caption is active so callers can reuse the shared 1x1 empty bitmap.
+     */
+    fun captionCacheKey(
+        captions: List<CaptionItem>,
+        currentMs: Long,
+        style: CaptionStyleConfig,
+        width: Int,
+        height: Int
+    ): Any? {
+        val active = captions.firstOrNull { currentMs in it.startMs..it.endMs } ?: return null
+        val animToken = when (style.animation) {
+            CaptionAnimation.WORD_HIGHLIGHT -> {
+                val words = active.words
+                words.indexOfFirst { currentMs in it.startMs..it.endMs }
+            }
+            CaptionAnimation.POP_IN -> {
+                val progress = ((currentMs - active.startMs).toFloat() / 250f).coerceIn(0f, 1f)
+                (progress * 20f).toInt()
+            }
+            CaptionAnimation.TYPEWRITER -> {
+                val totalDuration = (active.endMs - active.startMs).coerceAtLeast(1L)
+                val charProgress = ((currentMs - active.startMs).toFloat() / totalDuration).coerceIn(0f, 1f)
+                (active.text.length * charProgress).toInt().coerceIn(0, active.text.length)
+            }
+            CaptionAnimation.CLASSIC -> 0
+        }
+        return listOf(active.id, active.text, animToken, style, width, height)
+    }
+
+    /**
+     * Renders high-quality burning bitmap overlay of active captions for Media3 Transformer.
+     * Reuses a tiny 1x1 transparent bitmap on inactive frames and scales typography to [width]x[height].
      */
     fun renderCaptionBitmap(
         captions: List<CaptionItem>,
@@ -238,24 +270,29 @@ object AutoCaptionEngine {
         width: Int = 1080,
         height: Int = 1920
     ): Bitmap {
-        val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-        val activeCaption = captions.firstOrNull { currentMs in it.startMs..it.endMs } ?: return bitmap
+        val safeWidth = width.coerceAtLeast(2)
+        val safeHeight = height.coerceAtLeast(2)
+        val activeCaption = captions.firstOrNull { currentMs in it.startMs..it.endMs }
+            ?: return EmptyOverlayBitmapHolder.get()
 
+        val bitmap = Bitmap.createBitmap(safeWidth, safeHeight, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bitmap)
+        val scale = (minOf(safeWidth, safeHeight) / 1080f).coerceIn(0.35f, 2f)
+
         val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = style.textColor.toArgb()
             textSize = when (style.font) {
                 CaptionFont.BOLD -> 58f
                 CaptionFont.MONTSERRAT -> 54f
                 CaptionFont.POPPINS -> 52f
-            }
+            } * scale
             typeface = when (style.font) {
                 CaptionFont.BOLD -> Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
                 CaptionFont.MONTSERRAT -> Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
                 CaptionFont.POPPINS -> Typeface.create(Typeface.SERIF, Typeface.BOLD)
             }
             textAlign = Paint.Align.CENTER
-            setShadowLayer(8f, 0f, 4f, android.graphics.Color.BLACK)
+            setShadowLayer(8f * scale, 0f, 4f * scale, android.graphics.Color.BLACK)
         }
 
         val highlightPaint = Paint(paint).apply {
@@ -268,9 +305,9 @@ object AutoCaptionEngine {
         }
 
         val targetY = when (style.position) {
-            "Top" -> height * 0.18f
-            "Center" -> height * 0.50f
-            else -> height * 0.82f
+            "Top" -> safeHeight * 0.18f
+            "Center" -> safeHeight * 0.50f
+            else -> safeHeight * 0.82f
         }
 
         val text = activeCaption.text
@@ -281,21 +318,21 @@ object AutoCaptionEngine {
         // Draw background box if enabled
         if (style.showBackground) {
             val textWidth = paint.measureText(text)
-            val paddingH = 36f
-            val paddingV = 20f
+            val paddingH = 36f * scale
+            val paddingV = 20f * scale
             val boxRect = RectF(
-                (width / 2f) - (textWidth / 2f) - paddingH,
+                (safeWidth / 2f) - (textWidth / 2f) - paddingH,
                 targetY - paint.textSize - paddingV,
-                (width / 2f) + (textWidth / 2f) + paddingH,
+                (safeWidth / 2f) + (textWidth / 2f) + paddingH,
                 targetY + paddingV
             )
-            canvas.drawRoundRect(boxRect, 20f, 20f, bgPaint)
+            canvas.drawRoundRect(boxRect, 20f * scale, 20f * scale, bgPaint)
         }
 
         // Draw text with selected animation effect
         when (style.animation) {
             CaptionAnimation.WORD_HIGHLIGHT -> {
-                var currentX = (width / 2f) - (paint.measureText(text) / 2f)
+                var currentX = (safeWidth / 2f) - (paint.measureText(text) / 2f)
                 words.forEach { wordItem ->
                     val isCurrent = currentMs in wordItem.startMs..wordItem.endMs
                     val wordWithSpace = "${wordItem.word} "
@@ -306,10 +343,10 @@ object AutoCaptionEngine {
             }
             CaptionAnimation.POP_IN -> {
                 val progress = ((currentMs - activeCaption.startMs).toFloat() / 250f).coerceIn(0f, 1f)
-                val scale = 0.8f + (0.2f * progress)
+                val popScale = 0.8f + (0.2f * progress)
                 canvas.save()
-                canvas.scale(scale, scale, width / 2f, targetY)
-                canvas.drawText(text, width / 2f, targetY, highlightPaint)
+                canvas.scale(popScale, popScale, safeWidth / 2f, targetY)
+                canvas.drawText(text, safeWidth / 2f, targetY, highlightPaint)
                 canvas.restore()
             }
             CaptionAnimation.TYPEWRITER -> {
@@ -317,10 +354,10 @@ object AutoCaptionEngine {
                 val charProgress = ((currentMs - activeCaption.startMs).toFloat() / totalDuration).coerceIn(0f, 1f)
                 val charCount = (text.length * charProgress).toInt().coerceIn(0, text.length)
                 val visibleText = text.substring(0, charCount)
-                canvas.drawText(visibleText, width / 2f, targetY, highlightPaint)
+                canvas.drawText(visibleText, safeWidth / 2f, targetY, highlightPaint)
             }
             CaptionAnimation.CLASSIC -> {
-                canvas.drawText(text, width / 2f, targetY, paint)
+                canvas.drawText(text, safeWidth / 2f, targetY, paint)
             }
         }
 

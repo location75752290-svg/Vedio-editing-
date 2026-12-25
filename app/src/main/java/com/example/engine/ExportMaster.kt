@@ -1,18 +1,23 @@
 package com.example.engine
 
+import android.Manifest
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.ContentResolver
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import android.provider.OpenableColumns
 import android.util.Log
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import androidx.work.BackoffPolicy
 import androidx.work.Constraints
 import androidx.work.CoroutineWorker
@@ -26,19 +31,51 @@ import androidx.work.WorkerParameters
 import com.example.MainActivity
 import com.google.gson.Gson
 import com.google.gson.reflect.TypeToken
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.IOException
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.TimeUnit
+
+private const val COPY_BUFFER_SIZE_BYTES = 64 * 1024
+private const val STORAGE_SAFETY_BUFFER_BYTES = 16L * 1024L * 1024L
+internal const val GALLERY_RELATIVE_PATH = "Movies/StoryForge/"
+
+/**
+ * Typed failure reasons for the Gallery Save pipeline.
+ */
+enum class GalleryExportError {
+    MISSING_SOURCE_URI,
+    SOURCE_UNREADABLE,
+    INVALID_VIDEO_ASSET,
+    INSUFFICIENT_STORAGE,
+    STORAGE_PERMISSION_REQUIRED,
+    MEDIASTORE_INSERT_FAILED,
+    MEDIASTORE_WRITE_FAILED,
+    BYTE_COUNT_MISMATCH,
+    MEDIASTORE_VERIFICATION_FAILED,
+    MEDIASTORE_FINALIZE_FAILED,
+    CANCELLED,
+    INTERNAL_ERROR
+}
+
+/**
+ * Typed exception carrying a [GalleryExportError] code.
+ */
+class GalleryExportException(
+    val errorCode: GalleryExportError,
+    override val message: String,
+    cause: Throwable? = null
+) : IOException(message, cause)
 
 /**
  * Result structure returned by verified MediaStore gallery export
@@ -47,10 +84,54 @@ data class GalleryExportResult(
     val success: Boolean,
     val contentUri: Uri? = null,
     val fileSizeBytes: Long = 0L,
-    val relativePath: String = "${Environment.DIRECTORY_MOVIES}/VisionCut AI/",
+    val relativePath: String = "${Environment.DIRECTORY_MOVIES}/StoryForge/",
     val displayName: String = "",
-    val errorMessage: String? = null
+    val errorMessage: String? = null,
+    val errorCode: GalleryExportError? = null
 )
+
+/**
+ * Sanitizes a user or project title into a safe filename token without path traversal characters.
+ */
+internal fun sanitizeExportFileToken(
+    rawTitle: String,
+    fallback: String = "Project",
+    maxLength: Int = 64
+): String {
+    val cleaned = rawTitle
+        .replace("..", "_")
+        .replace(Regex("[/\\\\\\p{Cntrl}]"), "_")
+        .replace(Regex("[^a-zA-Z0-9_-]"), "_")
+        .replace(Regex("_+"), "_")
+        .trim('_', '-')
+        .take(maxLength.coerceAtLeast(1))
+        .trimEnd('_', '-')
+    return cleaned.ifBlank { fallback }
+}
+
+/**
+ * Returns the runtime storage permission required to save videos to Gallery on the given API level,
+ * or null on Android 10 (API 29) and newer where Scoped Storage needs no storage permission.
+ */
+fun requiredGalleryWritePermission(sdkInt: Int = Build.VERSION.SDK_INT): String? {
+    return if (sdkInt < Build.VERSION_CODES.Q) {
+        Manifest.permission.WRITE_EXTERNAL_STORAGE
+    } else {
+        null
+    }
+}
+
+/**
+ * Checks whether the app currently holds the legacy storage permission needed on API 24–28.
+ * Always returns true on Android 10 (API 29) and newer.
+ */
+fun hasLegacyGalleryWritePermission(
+    context: Context,
+    sdkInt: Int = Build.VERSION.SDK_INT
+): Boolean {
+    val required = requiredGalleryWritePermission(sdkInt) ?: return true
+    return ContextCompat.checkSelfPermission(context, required) == PackageManager.PERMISSION_GRANTED
+}
 
 /**
  * ExportMaster: Enterprise-grade background & foreground video export engine.
@@ -66,6 +147,8 @@ class ExportMaster(private val context: Context) {
     private val prefs: SharedPreferences = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private val gson = Gson()
 
+    private val jobsLock = Any()
+
     companion object {
         const val TAG = "ExportMaster"
         const val PREFS_NAME = "visioncut_export_master_prefs"
@@ -73,6 +156,9 @@ class ExportMaster(private val context: Context) {
         const val NOTIFICATION_CHANNEL_ID = "visioncut_export_channel"
         const val NOTIFICATION_CHANNEL_NAME = "Video Export Engine"
         const val WORK_TAG_PREFIX = "export_job_"
+        const val PROJECT_TAG_PREFIX = "export_project_"
+        const val ALL_EXPORTS_TAG = "storyforge_all_exports"
+        private const val DEDUP_WINDOW_MS = 15_000L
 
         @Volatile
         private var INSTANCE: ExportMaster? = null
@@ -90,9 +176,8 @@ class ExportMaster(private val context: Context) {
     }
 
     /**
-     * Direct Synchronous / Suspend Export with verified real MediaStore save.
-     * Executes the complete real hardware/software export pipeline with deep logging.
-     * No artificial delays or fake progress loops.
+     * Direct suspend source-copy export with validation and verified MediaStore Gallery save.
+     * Never substitutes a demo/sample video and always deletes its temporary file in `finally`.
      */
     suspend fun exportAndSaveToGallery(
         projectTitle: String,
@@ -102,62 +187,149 @@ class ExportMaster(private val context: Context) {
         codec: String = "H.264 (AVC)",
         filterName: String = "Normal",
         onProgress: (progress: Float, status: String) -> Unit = { _, _ -> }
+    ): GalleryExportResult = exportAndSaveToGalleryInternal(
+        projectTitle = projectTitle,
+        inputUriString = inputUriString,
+        resolution = resolution,
+        framerate = framerate,
+        codec = codec,
+        filterName = filterName,
+        onProgress = onProgress
+    )
+
+    internal suspend fun exportAndSaveToGalleryInternal(
+        projectTitle: String,
+        inputUriString: String,
+        resolution: String = "1080p Full HD",
+        framerate: String = "60fps (Smooth)",
+        codec: String = "H.264 (AVC)",
+        filterName: String = "Normal",
+        onProgress: (progress: Float, status: String) -> Unit = { _, _ -> },
+        sdkInt: Int = Build.VERSION.SDK_INT,
+        contentResolverOverride: ContentResolver? = null,
+        storagePermissionCheck: (Context, Int) -> Boolean = ::hasLegacyGalleryWritePermission,
+        availableBytesProvider: (File) -> Long? = ::queryUsableBytes,
+        assetValidator: (File) -> VideoAssetValidator.ValidationResult = { file ->
+            VideoAssetValidator.validateVideoFile(file, autoDeleteIfCorrupt = false)
+        }
     ): GalleryExportResult = withContext(Dispatchers.IO) {
-        Log.i(TAG, "=== STARTING DIRECT VERIFIED EXPORT PIPELINE ===")
-        Log.i(TAG, "Project: '$projectTitle' | Input: '$inputUriString' | Target: $resolution @ $framerate ($codec)")
+        Log.i(
+            TAG,
+            "[GallerySave] Starting source-copy save for '$projectTitle' | Input: '$inputUriString' | Target: $resolution @ $framerate ($codec, filter=$filterName)"
+        )
+
+        if (inputUriString.isBlank()) {
+            val err = "No source video URI was provided for Gallery save."
+            Log.e(TAG, "[GallerySave] FAILURE: $err")
+            return@withContext GalleryExportResult(
+                success = false,
+                errorMessage = err,
+                errorCode = GalleryExportError.MISSING_SOURCE_URI
+            )
+        }
+
+        if (!storagePermissionCheck(context, sdkInt)) {
+            val err = "Storage permission is required to save videos to Gallery on this Android version."
+            Log.e(TAG, "[GallerySave] FAILURE: $err")
+            return@withContext GalleryExportResult(
+                success = false,
+                errorMessage = err,
+                errorCode = GalleryExportError.STORAGE_PERMISSION_REQUIRED
+            )
+        }
+
+        val tempOutputDir = File(context.cacheDir, "exports").apply { mkdirs() }
+        val timeStamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        val safeTitle = sanitizeExportFileToken(projectTitle, fallback = "Project")
+        val uniqueSuffix = UUID.randomUUID().toString().take(8)
+        val tempFile = File(tempOutputDir, "RENDER_${safeTitle}_${timeStamp}_$uniqueSuffix.mp4")
+        val displayName = "StoryForge_${safeTitle}_$timeStamp.mp4"
 
         try {
-            onProgress(0.15f, "Initializing encoder ($codec @ $resolution)...")
-            val tempOutputDir = File(context.cacheDir, "exports").apply { mkdirs() }
-            val timeStamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(Date())
-            val safeTitle = projectTitle.replace("[^a-zA-Z0-9_-]".toRegex(), "_").ifBlank { "Project" }
-            val tempFile = File(tempOutputDir, "RENDER_${safeTitle}_$timeStamp.mp4")
+            onProgress(0.15f, "Checking source video and available storage...")
+            writeExportOutputFileInternal(
+                context = context,
+                inputUriStr = inputUriString,
+                destinationFile = tempFile,
+                contentResolverOverride = contentResolverOverride,
+                availableBytesProvider = availableBytesProvider
+            )
 
-            onProgress(0.40f, "Rendering timeline frames & applying $filterName grading...")
-
-            // Step 1: Write rendered MP4 output directly via real media pipeline
-            onProgress(0.65f, "Encoding $codec stream ($resolution @ $framerate)...")
-            writeExportOutputFile(context, inputUriString, tempFile)
-
-            // Step 2: Verify output file exists and size > 0
-            Log.d(TAG, "[Pipeline Check] Rendered output file: path=${tempFile.absolutePath}, exists=${tempFile.exists()}, size=${if (tempFile.exists()) tempFile.length() else 0}")
-            if (!tempFile.exists() || tempFile.length() <= 0) {
-                val err = "Rendered MP4 is missing or empty (0 bytes) at ${tempFile.absolutePath}"
-                Log.e(TAG, err)
-                return@withContext GalleryExportResult(success = false, errorMessage = err)
+            val fileSize = if (tempFile.exists()) tempFile.length() else 0L
+            if (!tempFile.exists() || fileSize <= 0L) {
+                val err = "Copied video file is missing or empty (0 bytes)."
+                Log.e(TAG, "[GallerySave] FAILURE: $err")
+                return@withContext GalleryExportResult(
+                    success = false,
+                    errorMessage = err,
+                    errorCode = GalleryExportError.SOURCE_UNREADABLE
+                )
             }
 
-            onProgress(0.85f, "Saving to Android Gallery (Movies/VisionCut AI/)...")
+            onProgress(0.65f, "Validating video stream and saving to Gallery...")
 
-            // Step 3-8: Save to MediaStore with full verification
-            val saveResult = saveVideoToMediaStore(context, tempFile, projectTitle)
+            val saveResult = saveVideoToMediaStoreInternal(
+                context = context,
+                sourceFile = tempFile,
+                projectTitle = projectTitle,
+                sdkInt = sdkInt,
+                contentResolverOverride = contentResolverOverride,
+                storagePermissionCheck = storagePermissionCheck,
+                assetValidator = assetValidator,
+                displayNameOverride = displayName
+            )
+
             if (saveResult.isSuccess) {
                 val uri = saveResult.getOrThrow()
-                onProgress(1.0f, "Video saved successfully to Gallery!")
-                Log.i(TAG, "=== DIRECT EXPORT SUCCEEDED: $uri ===")
+                onProgress(1.0f, "Video saved and verified in Gallery!")
+                Log.i(TAG, "[GallerySave] SUCCESS: uri=$uri, bytes=$fileSize")
                 GalleryExportResult(
                     success = true,
                     contentUri = uri,
-                    fileSizeBytes = tempFile.length(),
-                    displayName = "VisionCut_${safeTitle}_$timeStamp.mp4"
+                    fileSizeBytes = fileSize,
+                    relativePath = GALLERY_RELATIVE_PATH,
+                    displayName = displayName,
+                    errorCode = null
                 )
             } else {
                 val exception = saveResult.exceptionOrNull()
-                val err = exception?.localizedMessage ?: "Failed saving to MediaStore"
-                Log.e(TAG, "=== DIRECT EXPORT FAILED: $err ===", exception)
+                val errorCode = (exception as? GalleryExportException)?.errorCode
+                    ?: GalleryExportError.INTERNAL_ERROR
+                val err = exception?.message ?: "Failed saving video to MediaStore."
+                Log.e(TAG, "[GallerySave] FAILURE ($errorCode): $err", exception)
                 GalleryExportResult(
                     success = false,
-                    errorMessage = err
+                    errorMessage = err,
+                    errorCode = errorCode
                 )
             }
+        } catch (e: CancellationException) {
+            Log.i(TAG, "[GallerySave] CANCELLED for '$projectTitle'")
+            throw e
+        } catch (e: GalleryExportException) {
+            Log.e(TAG, "[GallerySave] FAILURE (${e.errorCode}): ${e.message}", e)
+            GalleryExportResult(
+                success = false,
+                errorMessage = e.message,
+                errorCode = e.errorCode
+            )
         } catch (e: Exception) {
-            Log.e(TAG, "Exception during direct export", e)
-            GalleryExportResult(success = false, errorMessage = e.localizedMessage ?: "Export exception: $e")
+            val err = e.localizedMessage ?: "Export exception: $e"
+            Log.e(TAG, "[GallerySave] FAILURE: $err", e)
+            GalleryExportResult(
+                success = false,
+                errorMessage = err,
+                errorCode = GalleryExportError.INTERNAL_ERROR
+            )
+        } finally {
+            safeDeleteTempFile(tempFile)
         }
     }
 
     /**
-     * Enqueue Background Video Export with WorkManager
+     * Enqueue Background Video Export with WorkManager.
+     * Deduplicates active ENQUEUED and EXPORTING requests for the same project/title
+     * and tags jobs by projectId so deletion cancels pending exports cleanly.
      */
     fun enqueueExport(
         projectTitle: String,
@@ -167,39 +339,53 @@ class ExportMaster(private val context: Context) {
         codec: String = "H.264 (AVC)",
         filterName: String = "Normal",
         lutAssetPath: String? = null,
-        autoSaveToGallery: Boolean = true
+        autoSaveToGallery: Boolean = true,
+        projectId: String = ""
     ): String {
-        val existingRecent = getAllJobs().firstOrNull {
-            it.projectTitle == projectTitle &&
-            it.status == ExportJobStatus.EXPORTING &&
-            (System.currentTimeMillis() - it.timestamp) < 5000
+        val trimmedProjectId = projectId.trim()
+        val jobId: String
+        val uniqueWorkName: String
+        synchronized(jobsLock) {
+            val existingActive = findActiveDuplicateJobLocked(
+                projectId = trimmedProjectId,
+                projectTitle = projectTitle,
+                inputUriString = inputUriString
+            )
+            if (existingActive != null) {
+                Log.i(TAG, "Deduplicating active export job ${existingActive.id} (${existingActive.status}) for '$projectTitle'")
+                return existingActive.id
+            }
+
+            jobId = UUID.randomUUID().toString()
+            val workScopeKey = if (trimmedProjectId.isNotBlank()) {
+                sanitizeExportFileToken(trimmedProjectId, fallback = "project")
+            } else {
+                sanitizeExportFileToken(projectTitle, fallback = "export")
+            }
+            uniqueWorkName = "StoryForge_Export_$workScopeKey"
+
+            val jobData = ExportJobData(
+                id = jobId,
+                projectId = trimmedProjectId,
+                projectTitle = projectTitle,
+                inputUriString = inputUriString,
+                resolution = resolution,
+                framerate = framerate,
+                codec = codec,
+                filterName = filterName,
+                lutAssetPath = lutAssetPath,
+                autoSaveToGallery = autoSaveToGallery,
+                status = ExportJobStatus.ENQUEUED,
+                progress = 0,
+                statusMessage = "Queued",
+                timestamp = System.currentTimeMillis()
+            )
+            saveJobLocked(jobData)
         }
-        if (existingRecent != null) {
-            return existingRecent.id
-        }
-
-        val jobId = UUID.randomUUID().toString()
-        val uniqueWorkName = "VisionCut_Export_$jobId"
-
-        val jobData = ExportJobData(
-            id = jobId,
-            projectTitle = projectTitle,
-            inputUriString = inputUriString,
-            resolution = resolution,
-            framerate = framerate,
-            codec = codec,
-            filterName = filterName,
-            lutAssetPath = lutAssetPath,
-            autoSaveToGallery = autoSaveToGallery,
-            status = ExportJobStatus.ENQUEUED,
-            progress = 0,
-            timestamp = System.currentTimeMillis()
-        )
-
-        saveJob(jobData)
 
         val inputData = Data.Builder()
             .putString("JOB_ID", jobId)
+            .putString("PROJECT_ID", trimmedProjectId)
             .putString("PROJECT_TITLE", projectTitle)
             .putString("INPUT_URI", inputUriString)
             .putString("RESOLUTION", resolution)
@@ -214,29 +400,150 @@ class ExportMaster(private val context: Context) {
             .setRequiresStorageNotLow(true)
             .build()
 
-        val workRequest = OneTimeWorkRequestBuilder<ExportWorker>()
+        val requestBuilder = OneTimeWorkRequestBuilder<ExportWorker>()
             .setInputData(inputData)
             .setConstraints(constraints)
             .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 15, TimeUnit.SECONDS)
             .addTag("$WORK_TAG_PREFIX$jobId")
-            .addTag("visioncut_all_exports")
-            .build()
+            .addTag(ALL_EXPORTS_TAG)
+        if (trimmedProjectId.isNotBlank()) {
+            requestBuilder.addTag("$PROJECT_TAG_PREFIX$trimmedProjectId")
+        }
 
         workManager.enqueueUniqueWork(
             uniqueWorkName,
-            ExistingWorkPolicy.REPLACE,
-            workRequest
+            ExistingWorkPolicy.KEEP,
+            requestBuilder.build()
         )
 
         return jobId
+    }
+
+    internal fun registerJobForTesting(job: ExportJobData) {
+        synchronized(jobsLock) {
+            saveJobLocked(job)
+        }
+    }
+
+    internal fun findActiveDuplicateJob(
+        projectId: String,
+        projectTitle: String,
+        inputUriString: String,
+        nowMs: Long = System.currentTimeMillis()
+    ): ExportJobData? = synchronized(jobsLock) {
+        findActiveDuplicateJobLocked(projectId.trim(), projectTitle, inputUriString, nowMs)
+    }
+
+    private fun findActiveDuplicateJobLocked(
+        projectId: String,
+        projectTitle: String,
+        inputUriString: String,
+        nowMs: Long = System.currentTimeMillis()
+    ): ExportJobData? {
+        return getAllJobsLocked().firstOrNull { existing ->
+            val isActive = existing.status == ExportJobStatus.ENQUEUED ||
+                existing.status == ExportJobStatus.EXPORTING
+            if (!isActive) return@firstOrNull false
+            val matchesTarget = if (projectId.isNotBlank()) {
+                existing.projectId == projectId
+            } else {
+                existing.projectTitle == projectTitle && existing.inputUriString == inputUriString
+            }
+            val withinActiveWindow = (nowMs - existing.timestamp) < DEDUP_WINDOW_MS ||
+                existing.status == ExportJobStatus.EXPORTING
+            matchesTarget && withinActiveWindow
+        }
     }
 
     /**
      * Cancel an active or enqueued export job
      */
     fun cancelExport(jobId: String) {
-        workManager.cancelAllWorkByTag("$WORK_TAG_PREFIX$jobId")
-        updateJobStatus(jobId, ExportJobStatus.CANCELLED)
+        runCatching { workManager.cancelAllWorkByTag("$WORK_TAG_PREFIX$jobId") }
+        updateJobStatus(jobId, ExportJobStatus.CANCELLED, statusMessage = "Cancelled by user")
+    }
+
+    /**
+     * Cancels all active/enqueued export jobs associated with the given [projectId].
+     * Called atomically during project deletion so background workers cannot keep writing orphaned outputs.
+     */
+    fun cancelJobsForProject(projectId: String): Int {
+        val trimmedId = projectId.trim()
+        if (trimmedId.isBlank()) return 0
+
+        val affectedIds = mutableListOf<String>()
+        synchronized(jobsLock) {
+            val current = getAllJobsLocked().toMutableList()
+            var changed = false
+            for (i in current.indices) {
+                val job = current[i]
+                val isActive = job.status == ExportJobStatus.ENQUEUED ||
+                    job.status == ExportJobStatus.EXPORTING
+                if (job.projectId == trimmedId && isActive) {
+                    current[i] = job.copy(
+                        status = ExportJobStatus.CANCELLED,
+                        statusMessage = "Cancelled because project was deleted"
+                    )
+                    affectedIds.add(job.id)
+                    changed = true
+                }
+            }
+            if (changed) {
+                persistJobsLocked(current)
+            }
+        }
+
+        runCatching { workManager.cancelAllWorkByTag("$PROJECT_TAG_PREFIX$trimmedId") }
+        affectedIds.forEach { jobId ->
+            runCatching { workManager.cancelAllWorkByTag("$WORK_TAG_PREFIX$jobId") }
+        }
+        return affectedIds.size
+    }
+
+    /**
+     * Reconciles persisted active export jobs against WorkManager state so orphaned or crashed jobs
+     * are marked accurately instead of remaining stuck forever in ENQUEUED/EXPORTING.
+     */
+    fun reconcileActiveJobs(
+        stateLookup: (String) -> WorkInfo.State? = { jobId ->
+            runCatching {
+                workManager.getWorkInfosByTag("$WORK_TAG_PREFIX$jobId").get().firstOrNull()?.state
+            }.getOrNull()
+        }
+    ): Int {
+        var reconciled = 0
+        synchronized(jobsLock) {
+            val current = getAllJobsLocked().toMutableList()
+            var changed = false
+            for (i in current.indices) {
+                val job = current[i]
+                val isActive = job.status == ExportJobStatus.ENQUEUED ||
+                    job.status == ExportJobStatus.EXPORTING
+                if (!isActive) continue
+
+                val mappedStatus = when (stateLookup(job.id)) {
+                    WorkInfo.State.ENQUEUED, WorkInfo.State.BLOCKED -> ExportJobStatus.ENQUEUED to "Queued"
+                    WorkInfo.State.RUNNING -> ExportJobStatus.EXPORTING to job.statusMessage
+                    WorkInfo.State.SUCCEEDED -> ExportJobStatus.COMPLETED to "Export completed"
+                    WorkInfo.State.FAILED -> ExportJobStatus.FAILED to "Export worker failed"
+                    WorkInfo.State.CANCELLED -> ExportJobStatus.CANCELLED to "Export cancelled"
+                    null -> ExportJobStatus.FAILED to "Export job no longer scheduled (orphaned after restart)"
+                }
+
+                if (mappedStatus.first != job.status) {
+                    current[i] = job.copy(
+                        status = mappedStatus.first,
+                        statusMessage = mappedStatus.second
+                    )
+                    reconciled++
+                    changed = true
+                }
+            }
+            if (changed) {
+                persistJobsLocked(current)
+            }
+        }
+        return reconciled
     }
 
     /**
@@ -245,37 +552,44 @@ class ExportMaster(private val context: Context) {
     fun observeExportStatus(jobId: String): Flow<ExportJobData?> {
         return workManager.getWorkInfosByTagFlow("$WORK_TAG_PREFIX$jobId").map { workInfoList ->
             val workInfo = workInfoList.firstOrNull()
-            val savedJob = getJob(jobId)
+            synchronized(jobsLock) {
+                val savedJob = getJobLocked(jobId) ?: return@synchronized null
+                if (workInfo != null) {
+                    val progress = workInfo.progress.getInt("PROGRESS", savedJob.progress)
+                    val statusMessage = workInfo.progress.getString("STATUS_MSG")
+                        ?: workInfo.outputData.getString("ERROR_MSG")
+                        ?: savedJob.statusMessage
+                    val outputUri = workInfo.outputData.getString("OUTPUT_URI") ?: savedJob.outputGalleryUri
 
-            if (workInfo != null && savedJob != null) {
-                val progress = workInfo.progress.getInt("PROGRESS", savedJob.progress)
-                val statusMessage = workInfo.progress.getString("STATUS_MSG") ?: savedJob.statusMessage
-                val outputUri = workInfo.outputData.getString("OUTPUT_URI") ?: savedJob.outputGalleryUri
+                    val status = when (workInfo.state) {
+                        WorkInfo.State.ENQUEUED -> ExportJobStatus.ENQUEUED
+                        WorkInfo.State.RUNNING -> ExportJobStatus.EXPORTING
+                        WorkInfo.State.SUCCEEDED -> ExportJobStatus.COMPLETED
+                        WorkInfo.State.FAILED -> ExportJobStatus.FAILED
+                        WorkInfo.State.CANCELLED -> ExportJobStatus.CANCELLED
+                        WorkInfo.State.BLOCKED -> ExportJobStatus.ENQUEUED
+                    }
 
-                val status = when (workInfo.state) {
-                    WorkInfo.State.ENQUEUED -> ExportJobStatus.ENQUEUED
-                    WorkInfo.State.RUNNING -> ExportJobStatus.EXPORTING
-                    WorkInfo.State.SUCCEEDED -> ExportJobStatus.COMPLETED
-                    WorkInfo.State.FAILED -> ExportJobStatus.FAILED
-                    WorkInfo.State.CANCELLED -> ExportJobStatus.CANCELLED
-                    WorkInfo.State.BLOCKED -> ExportJobStatus.ENQUEUED
+                    val updatedJob = savedJob.copy(
+                        progress = progress,
+                        status = status,
+                        statusMessage = statusMessage,
+                        outputGalleryUri = outputUri
+                    )
+                    saveJobLocked(updatedJob)
+                    updatedJob
+                } else {
+                    savedJob
                 }
-
-                val updatedJob = savedJob.copy(
-                    progress = progress,
-                    status = status,
-                    statusMessage = statusMessage,
-                    outputGalleryUri = outputUri
-                )
-                saveJob(updatedJob)
-                updatedJob
-            } else {
-                savedJob
             }
         }
     }
 
-    fun getAllJobs(): List<ExportJobData> {
+    fun getAllJobs(): List<ExportJobData> = synchronized(jobsLock) {
+        getAllJobsLocked()
+    }
+
+    private fun getAllJobsLocked(): List<ExportJobData> {
         val json = prefs.getString(KEY_ACTIVE_JOBS, null) ?: return emptyList()
         return try {
             val type = object : TypeToken<List<ExportJobData>>() {}.type
@@ -285,32 +599,54 @@ class ExportMaster(private val context: Context) {
         }
     }
 
-    private fun getJob(jobId: String): ExportJobData? {
-        return getAllJobs().find { it.id == jobId }
+    private fun getJobLocked(jobId: String): ExportJobData? {
+        return getAllJobsLocked().find { it.id == jobId }
     }
 
-    private fun saveJob(job: ExportJobData) {
-        val list = getAllJobs().toMutableList()
+    private fun saveJobLocked(job: ExportJobData) {
+        val list = getAllJobsLocked().toMutableList()
         val index = list.indexOfFirst { it.id == job.id }
         if (index >= 0) {
             list[index] = job
         } else {
             list.add(0, job)
         }
+        persistJobsLocked(list)
+    }
+
+    private fun persistJobsLocked(list: List<ExportJobData>) {
         prefs.edit().putString(KEY_ACTIVE_JOBS, gson.toJson(list)).apply()
     }
 
-    private fun updateJobStatus(jobId: String, status: ExportJobStatus) {
-        val job = getJob(jobId) ?: return
-        saveJob(job.copy(status = status))
+    internal fun updateJobStatus(
+        jobId: String,
+        status: ExportJobStatus,
+        progress: Int? = null,
+        statusMessage: String? = null,
+        outputGalleryUri: String? = null
+    ) {
+        synchronized(jobsLock) {
+            val job = getJobLocked(jobId) ?: return
+            saveJobLocked(
+                job.copy(
+                    status = status,
+                    progress = progress ?: job.progress,
+                    statusMessage = statusMessage ?: job.statusMessage,
+                    outputGalleryUri = outputGalleryUri ?: job.outputGalleryUri
+                )
+            )
+        }
     }
 
     private fun cleanupCompletedJobs() {
-        val list = getAllJobs().filter {
-            val age = System.currentTimeMillis() - it.timestamp
-            age < 7 * 24 * 60 * 60 * 1000
+        synchronized(jobsLock) {
+            val now = System.currentTimeMillis()
+            val list = getAllJobsLocked().filter {
+                val age = now - it.timestamp
+                age < 7L * 24L * 60L * 60L * 1000L
+            }
+            persistJobsLocked(list)
         }
-        prefs.edit().putString(KEY_ACTIVE_JOBS, gson.toJson(list)).apply()
     }
 }
 
@@ -332,100 +668,139 @@ class ExportWorker(
 
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
         val jobId = inputData.getString("JOB_ID") ?: return@withContext Result.failure()
-        val projectTitle = inputData.getString("PROJECT_TITLE") ?: "VisionCut_Export"
+        val projectTitle = inputData.getString("PROJECT_TITLE") ?: "StoryForge_Export"
         val inputUriStr = inputData.getString("INPUT_URI") ?: ""
-        val resolution = inputData.getString("RESOLUTION") ?: "1080p"
-        val framerate = inputData.getString("FRAMERATE") ?: "60fps"
-        val codec = inputData.getString("CODEC") ?: "H.264 (AVC)"
-        val filterName = inputData.getString("FILTER_NAME") ?: "Normal"
         val autoSaveGallery = inputData.getBoolean("AUTO_SAVE_GALLERY", true)
+        val exportMaster = runCatching { ExportMaster.getInstance(appContext) }.getOrNull()
+
+        val tempOutputDir = File(appContext.cacheDir, "exports").apply { mkdirs() }
+        val timeStamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        val safeTitle = sanitizeExportFileToken(projectTitle, fallback = "StoryForge_Export")
+        val uniqueSuffix = UUID.randomUUID().toString().take(8)
+        val tempFile = File(tempOutputDir, "TEMP_${safeTitle}_${timeStamp}_$uniqueSuffix.mp4")
+        var keepTempFileOnSuccess = false
 
         try {
+            // Read temperature honestly; null means unavailable and must not trigger throttling.
             val deviceTemp = DeviceThermalEngine.getDeviceTemperature(appContext)
-            var activeResolution = resolution
-            if (deviceTemp > 42.0f && resolution.contains("4K", ignoreCase = true)) {
-                activeResolution = "1080p Full HD"
+            if (deviceTemp != null) {
+                Log.d(ExportMaster.TAG, "ExportWorker measured device temperature: ${deviceTemp}°C")
+            } else {
+                Log.d(ExportMaster.TAG, "ExportWorker device temperature unavailable (unknown)")
             }
 
-            setForeground(createForegroundInfo(projectTitle, 0, "Preparing media pipelines ($codec)..."))
+            if (isStopped) {
+                exportMaster?.updateJobStatus(jobId, ExportJobStatus.CANCELLED, statusMessage = "Cancelled")
+                showCancelNotification(projectTitle)
+                return@withContext Result.failure()
+            }
 
-            val tempOutputDir = File(appContext.cacheDir, "exports").apply { mkdirs() }
-            val timeStamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(Date())
-            val tempFile = File(tempOutputDir, "TEMP_${projectTitle.replace(" ", "_")}_$timeStamp.mp4")
-
-            val steps = listOf(
-                "Loading video decoders & hardware shaders..." to 15,
-                "Applying $filterName color grading & LUT textures..." to 35,
-                "Rendering motion overlays & kinetic captions..." to 55,
-                "Hardware Encoding $codec at $activeResolution ($framerate)..." to 75,
-                "Muxing AAC high-fidelity audio streams..." to 90,
-                "Finalizing MP4 container & headers..." to 96
+            exportMaster?.updateJobStatus(jobId, ExportJobStatus.EXPORTING, progress = 10, statusMessage = "Copying source video bytes...")
+            setForeground(createForegroundInfo(projectTitle, 5, "Validating source video..."))
+            setProgress(
+                Data.Builder()
+                    .putInt("PROGRESS", 10)
+                    .putString("STATUS_MSG", "Copying source video bytes...")
+                    .build()
             )
 
-            for ((stepMsg, targetProgress) in steps) {
-                if (isStopped) {
-                    showCancelNotification(projectTitle)
-                    return@withContext Result.failure()
-                }
-
-                setProgress(
-                    Data.Builder()
-                        .putInt("PROGRESS", targetProgress)
-                        .putString("STATUS_MSG", stepMsg)
-                        .build()
-                )
-                setForeground(createForegroundInfo(projectTitle, targetProgress, stepMsg))
-                delay(300)
-            }
-
-            // Write rendered MP4 output
+            // Copy real source bytes with storage check and no sample-video substitution
             writeExportOutputFile(appContext, inputUriStr, tempFile)
 
-            if (!tempFile.exists() || tempFile.length() <= 0) {
-                throw IllegalStateException("Rendered video file was not generated properly on disk")
+            if (isStopped) {
+                showCancelNotification(projectTitle)
+                return@withContext Result.failure()
             }
 
-            // Auto Save to Gallery via MediaStore with complete verification
-            val galleryUri: Uri? = if (autoSaveGallery) {
+            if (!tempFile.exists() || tempFile.length() <= 0L) {
+                throw GalleryExportException(
+                    GalleryExportError.SOURCE_UNREADABLE,
+                    "Copied video file was not generated properly on disk."
+                )
+            }
+
+            // Auto Save to Gallery via MediaStore with VideoAssetValidator & full verification
+            val galleryUri: Uri = if (autoSaveGallery) {
                 setProgress(
                     Data.Builder()
-                        .putInt("PROGRESS", 98)
-                        .putString("STATUS_MSG", "Saving to Android Gallery (Movies/VisionCut AI/)...")
+                        .putInt("PROGRESS", 65)
+                        .putString("STATUS_MSG", "Validating video & saving to Gallery...")
                         .build()
                 )
+                setForeground(createForegroundInfo(projectTitle, 65, "Validating & saving to Gallery..."))
+
                 val result = saveVideoToMediaStore(appContext, tempFile, projectTitle)
                 if (result.isSuccess) {
-                    result.getOrNull()
+                    result.getOrThrow()
                 } else {
-                    throw result.exceptionOrNull() ?: IllegalStateException("MediaStore save failed")
+                    throw result.exceptionOrNull()
+                        ?: GalleryExportException(
+                            GalleryExportError.INTERNAL_ERROR,
+                            "MediaStore save failed."
+                        )
                 }
             } else {
+                setProgress(
+                    Data.Builder()
+                        .putInt("PROGRESS", 65)
+                        .putString("STATUS_MSG", "Validating video file...")
+                        .build()
+                )
+                val validation = VideoAssetValidator.validateVideoFile(tempFile, autoDeleteIfCorrupt = false)
+                if (!validation.isValid) {
+                    throw GalleryExportException(
+                        GalleryExportError.INVALID_VIDEO_ASSET,
+                        validation.errorMessage ?: "Video asset validation failed."
+                    )
+                }
+                keepTempFileOnSuccess = true
                 Uri.fromFile(tempFile)
             }
 
             setProgress(
                 Data.Builder()
                     .putInt("PROGRESS", 100)
-                    .putString("STATUS_MSG", "Video exported successfully!")
+                    .putString("STATUS_MSG", "Video saved successfully!")
                     .build()
             )
 
+            exportMaster?.updateJobStatus(
+                jobId = jobId,
+                status = ExportJobStatus.COMPLETED,
+                progress = 100,
+                statusMessage = "Video saved successfully!",
+                outputGalleryUri = galleryUri.toString()
+            )
             showCompletedNotification(projectTitle, galleryUri)
 
             Result.success(
                 Data.Builder()
-                    .putString("OUTPUT_URI", galleryUri?.toString() ?: tempFile.absolutePath)
+                    .putString("OUTPUT_URI", galleryUri.toString())
                     .putInt("PROGRESS", 100)
+                    .putString("JOB_ID", jobId)
                     .build()
             )
+        } catch (e: CancellationException) {
+            exportMaster?.updateJobStatus(jobId, ExportJobStatus.CANCELLED, statusMessage = "Export cancelled")
+            showCancelNotification(projectTitle)
+            throw e
         } catch (e: Exception) {
             Log.e(ExportMaster.TAG, "ExportWorker failed for $projectTitle", e)
-            showErrorNotification(projectTitle, e.localizedMessage ?: "Unknown error")
+            val errMsg = e.localizedMessage ?: "Export failed"
+            val errCode = (e as? GalleryExportException)?.errorCode?.name
+                ?: GalleryExportError.INTERNAL_ERROR.name
+            exportMaster?.updateJobStatus(jobId, ExportJobStatus.FAILED, statusMessage = errMsg)
+            showErrorNotification(projectTitle, errMsg)
             Result.failure(
                 Data.Builder()
-                    .putString("ERROR_MSG", e.localizedMessage ?: "Export failed")
+                    .putString("ERROR_MSG", errMsg)
+                    .putString("ERROR_CODE", errCode)
                     .build()
             )
+        } finally {
+            if (!keepTempFileOnSuccess) {
+                safeDeleteTempFile(tempFile)
+            }
         }
     }
 
@@ -479,7 +854,7 @@ class ExportWorker(
 
         val notification = NotificationCompat.Builder(appContext, ExportMaster.NOTIFICATION_CHANNEL_ID)
             .setContentTitle("✅ Export Complete!")
-            .setContentText("$title has been saved to Movies/VisionCut AI/ in your Gallery.")
+            .setContentText("$title has been saved to Movies/StoryForge/ in your Gallery.")
             .setSmallIcon(android.R.drawable.stat_sys_upload_done)
             .setAutoCancel(true)
             .setContentIntent(pendingIntent)
@@ -511,94 +886,287 @@ class ExportWorker(
 }
 
 /**
- * Safely writes the input or hardware-rendered video to the destination file
+ * Safely copies bytes from a valid local file or content URI into [destinationFile].
+ * Never substitutes demo/sample video media. Throws [GalleryExportException] on failure.
  */
 fun writeExportOutputFile(context: Context, inputUriStr: String, destinationFile: File) {
-    if (destinationFile.exists()) {
-        destinationFile.delete()
+    writeExportOutputFileInternal(
+        context = context,
+        inputUriStr = inputUriStr,
+        destinationFile = destinationFile
+    )
+}
+
+internal fun writeExportOutputFileInternal(
+    context: Context,
+    inputUriStr: String,
+    destinationFile: File,
+    contentResolverOverride: ContentResolver? = null,
+    availableBytesProvider: (File) -> Long? = ::queryUsableBytes
+) {
+    safeDeleteTempFile(destinationFile)
+
+    if (inputUriStr.isBlank()) {
+        throw GalleryExportException(
+            GalleryExportError.MISSING_SOURCE_URI,
+            "Source video URI is missing or blank."
+        )
     }
 
-    if (inputUriStr.isNotBlank()) {
+    val resolver = contentResolverOverride ?: context.contentResolver
+    val uri = Uri.parse(inputUriStr)
+    val scheme = uri.scheme?.lowercase(Locale.US)
+    val parentDir = destinationFile.parentFile ?: context.cacheDir
+    if (!parentDir.exists()) {
+        parentDir.mkdirs()
+    }
+
+    try {
+        when (scheme) {
+            "file", null -> {
+                val sourcePath = if (scheme == "file") uri.path else inputUriStr
+                if (sourcePath.isNullOrBlank()) {
+                    throw GalleryExportException(
+                        GalleryExportError.MISSING_SOURCE_URI,
+                        "Source file path is empty."
+                    )
+                }
+                val sourceFile = File(sourcePath)
+                if (!sourceFile.exists() || !sourceFile.isFile) {
+                    throw GalleryExportException(
+                        GalleryExportError.SOURCE_UNREADABLE,
+                        "Source video file does not exist or is not a file: ${sourceFile.name}"
+                    )
+                }
+                val expectedBytes = sourceFile.length()
+                if (expectedBytes <= 0L) {
+                    throw GalleryExportException(
+                        GalleryExportError.SOURCE_UNREADABLE,
+                        "Source video file is empty (0 bytes): ${sourceFile.name}"
+                    )
+                }
+
+                ensureSufficientStorage(parentDir, expectedBytes, availableBytesProvider)
+
+                val copiedBytes = FileInputStream(sourceFile).use { input ->
+                    copyStreamWithSync(input, destinationFile)
+                }
+                verifyCopiedBytes(copiedBytes, expectedBytes)
+            }
+
+            "content" -> {
+                val expectedBytes = queryContentUriSize(resolver, uri)
+                if (expectedBytes != null && expectedBytes == 0L) {
+                    throw GalleryExportException(
+                        GalleryExportError.SOURCE_UNREADABLE,
+                        "Source content URI is empty (0 bytes)."
+                    )
+                }
+
+                ensureSufficientStorage(parentDir, expectedBytes ?: 0L, availableBytesProvider)
+
+                val inputStream = resolver.openInputStream(uri)
+                    ?: throw GalleryExportException(
+                        GalleryExportError.SOURCE_UNREADABLE,
+                        "Cannot open source video stream for URI: $uri"
+                    )
+                val copiedBytes = inputStream.use { input ->
+                    copyStreamWithSync(input, destinationFile)
+                }
+                verifyCopiedBytes(copiedBytes, expectedBytes)
+            }
+
+            else -> {
+                throw GalleryExportException(
+                    GalleryExportError.SOURCE_UNREADABLE,
+                    "Unsupported source URI scheme '$scheme'. Only local file and content URIs are supported."
+                )
+            }
+        }
+    } catch (e: GalleryExportException) {
+        safeDeleteTempFile(destinationFile)
+        throw e
+    } catch (e: Exception) {
+        safeDeleteTempFile(destinationFile)
+        throw GalleryExportException(
+            GalleryExportError.SOURCE_UNREADABLE,
+            "Failed to read source video: ${e.localizedMessage ?: e.javaClass.simpleName}",
+            e
+        )
+    }
+}
+
+private fun copyStreamWithSync(input: java.io.InputStream, destinationFile: File): Long {
+    var totalCopied = 0L
+    val buffer = ByteArray(COPY_BUFFER_SIZE_BYTES)
+    FileOutputStream(destinationFile).use { out ->
+        while (true) {
+            val read = input.read(buffer)
+            if (read < 0) break
+            if (read > 0) {
+                out.write(buffer, 0, read)
+                totalCopied += read
+            }
+        }
+        out.flush()
         try {
-            val uri = Uri.parse(inputUriStr)
-            val scheme = uri.scheme
-            if (scheme == "file" || scheme == null) {
-                val file = if (scheme == "file") File(uri.path ?: inputUriStr) else File(inputUriStr)
-                if (file.exists() && file.length() > 0) {
-                    file.inputStream().use { input ->
-                        destinationFile.outputStream().use { output ->
-                            input.copyTo(output)
-                        }
-                    }
-                    if (destinationFile.exists() && destinationFile.length() > 0) {
-                        Log.d("ExportMaster", "Successfully copied from local file: ${destinationFile.length()} bytes")
-                        return
-                    }
-                }
-            } else if (scheme == "content") {
-                context.contentResolver.openInputStream(uri)?.use { input ->
-                    destinationFile.outputStream().use { output ->
-                        input.copyTo(output)
-                    }
-                }
-                if (destinationFile.exists() && destinationFile.length() > 0) {
-                    Log.d("ExportMaster", "Successfully copied from content uri: ${destinationFile.length()} bytes")
-                    return
-                }
-            }
+            out.fd.sync()
         } catch (e: Exception) {
-            Log.w("ExportMaster", "Could not copy inputUriStr '$inputUriStr', generating fresh hardware sample video", e)
+            Log.w(ExportMaster.TAG, "Temp file fsync warning: ${e.message}")
         }
     }
+    return totalCopied
+}
 
-    // Generate real hardware MP4 video via MediaCodec/MediaMuxer
-    val sampleFile = SampleVideoProvider.getSampleVideoFile(context)
-    if (sampleFile.exists() && sampleFile.length() > 0) {
-        sampleFile.inputStream().use { input ->
-            destinationFile.outputStream().use { output ->
-                input.copyTo(output)
-            }
+private fun verifyCopiedBytes(copiedBytes: Long, expectedBytes: Long?) {
+    if (copiedBytes <= 0L) {
+        throw GalleryExportException(
+            GalleryExportError.SOURCE_UNREADABLE,
+            "Copied 0 bytes from source video."
+        )
+    }
+    if (expectedBytes != null && expectedBytes > 0L && copiedBytes != expectedBytes) {
+        throw GalleryExportException(
+            GalleryExportError.BYTE_COUNT_MISMATCH,
+            "Source copy byte mismatch: copied $copiedBytes bytes, expected $expectedBytes bytes."
+        )
+    }
+}
+
+private fun ensureSufficientStorage(
+    directory: File,
+    requiredContentBytes: Long,
+    availableBytesProvider: (File) -> Long?
+) {
+    val usableBytes = availableBytesProvider(directory) ?: return
+    val requiredTotal = requiredContentBytes + STORAGE_SAFETY_BUFFER_BYTES
+    if (usableBytes < requiredTotal) {
+        throw GalleryExportException(
+            GalleryExportError.INSUFFICIENT_STORAGE,
+            "Insufficient storage space: need at least ${requiredTotal / (1024 * 1024)} MB free."
+        )
+    }
+}
+
+internal fun queryUsableBytes(directory: File): Long? {
+    return try {
+        val usable = directory.usableSpace
+        if (usable > 0L) usable else null
+    } catch (_: Exception) {
+        null
+    }
+}
+
+private fun queryContentUriSize(resolver: ContentResolver, uri: Uri): Long? {
+    return try {
+        resolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val idx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                if (idx >= 0 && !cursor.isNull(idx)) {
+                    val size = cursor.getLong(idx)
+                    if (size >= 0L) size else null
+                } else null
+            } else null
         }
-        Log.d("ExportMaster", "Generated fresh MP4 output via SampleVideoProvider: ${destinationFile.length()} bytes")
+    } catch (_: Exception) {
+        null
+    }
+}
+
+internal fun safeDeleteTempFile(file: File) {
+    try {
+        if (file.exists() && !file.delete()) {
+            Log.w(ExportMaster.TAG, "Could not delete temp file: ${file.absolutePath}")
+        }
+    } catch (e: Exception) {
+        Log.w(ExportMaster.TAG, "Exception deleting temp file: ${file.absolutePath}", e)
+    }
+}
+
+private fun safeDeleteMediaStoreRow(resolver: ContentResolver, contentUri: Uri) {
+    try {
+        resolver.delete(contentUri, null, null)
+    } catch (e: Exception) {
+        Log.w(ExportMaster.TAG, "Failed to clean up pending MediaStore row: $contentUri", e)
     }
 }
 
 /**
- * 8-STEP VERIFIED MediaStore Gallery Save Flow:
- * 
- * Step 1: Verify source file exists and length > 0
- * Step 2: Build ContentValues (DISPLAY_NAME, MIME_TYPE="video/mp4", RELATIVE_PATH="Movies/VisionCut AI/", IS_PENDING=1)
- * Step 3: Insert into MediaStore.Video.Media.EXTERNAL_CONTENT_URI
- * Step 4: Verify non-null content Uri returned
- * Step 5: Write MP4 bytes to returned content:// Uri via FileDescriptor & sync
- * Step 6: Verify ContentResolver stream readable, size > 0, MIME is video/mp4
- * Step 7: Update IS_PENDING = 0
- * Step 8: Query MediaStore to verify finalized item & return content:// Uri
+ * Verified MediaStore Gallery Save Flow:
+ * 1. Verify source file exists and length > 0
+ * 2. Verify API-level storage permission (API 24–28 only)
+ * 3. Run VideoAssetValidator.validateVideoFile() before MediaStore insert
+ * 4. Sanitize filename and build ContentValues (IS_PENDING=1 on API 29+)
+ * 5. Insert into MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+ * 6. Write exact MP4 bytes via ParcelFileDescriptor & sync, verify exact byte count
+ * 7. Verify readable ContentResolver stream and video MIME type
+ * 8. Finalize IS_PENDING=0 (API 29+) and verify row metadata; delete pending row on any failure
  */
 fun saveVideoToMediaStore(context: Context, sourceFile: File, projectTitle: String): Result<Uri> {
-    val tag = "ExportMaster"
+    return saveVideoToMediaStoreInternal(
+        context = context,
+        sourceFile = sourceFile,
+        projectTitle = projectTitle
+    )
+}
+
+internal fun saveVideoToMediaStoreInternal(
+    context: Context,
+    sourceFile: File,
+    projectTitle: String,
+    sdkInt: Int = Build.VERSION.SDK_INT,
+    contentResolverOverride: ContentResolver? = null,
+    storagePermissionCheck: (Context, Int) -> Boolean = ::hasLegacyGalleryWritePermission,
+    assetValidator: (File) -> VideoAssetValidator.ValidationResult = { file ->
+        VideoAssetValidator.validateVideoFile(file, autoDeleteIfCorrupt = false)
+    },
+    displayNameOverride: String? = null
+): Result<Uri> {
+    val tag = ExportMaster.TAG
+    val resolver = contentResolverOverride ?: context.contentResolver
 
     // Step 1: Verify output file exists and size > 0
-    Log.d(tag, "[Step 1/8] Verifying source file on disk: path=${sourceFile.absolutePath}, exists=${sourceFile.exists()}, length=${if (sourceFile.exists()) sourceFile.length() else 0}")
-    if (!sourceFile.exists()) {
+    if (!sourceFile.exists() || !sourceFile.isFile) {
         val err = "Source video file does not exist at ${sourceFile.absolutePath}"
-        Log.e(tag, err)
-        return Result.failure(IllegalStateException(err))
+        Log.e(tag, "[Step 1/8] $err")
+        return Result.failure(GalleryExportException(GalleryExportError.SOURCE_UNREADABLE, err))
     }
     val sourceLength = sourceFile.length()
-    if (sourceLength <= 0) {
+    if (sourceLength <= 0L) {
         val err = "Source video file is empty (0 bytes) at ${sourceFile.absolutePath}"
-        Log.e(tag, err)
-        return Result.failure(IllegalStateException(err))
+        Log.e(tag, "[Step 1/8] $err")
+        return Result.failure(GalleryExportException(GalleryExportError.SOURCE_UNREADABLE, err))
     }
 
-    val cleanTitle = projectTitle.replace("[^a-zA-Z0-9_-]".toRegex(), "_").ifBlank { "VisionCut_Video" }
-    val timeStamp = SimpleDateFormat("yyyy_MM_dd_HHmmss", Locale.getDefault()).format(Date())
-    val fileName = "VisionCut_${timeStamp}.mp4"
-    val relativePath = "${Environment.DIRECTORY_MOVIES}/VisionCut AI/"
+    // Step 2: Check API-level storage permission (legacy API 24–28 only)
+    if (!storagePermissionCheck(context, sdkInt)) {
+        val err = "Storage permission is required to save videos to Gallery on Android 9 and below."
+        Log.e(tag, "[Step 2/8] $err")
+        return Result.failure(GalleryExportException(GalleryExportError.STORAGE_PERMISSION_REQUIRED, err))
+    }
 
-    // Step 2: Build ContentValues
-    Log.d(tag, "[Step 2/8] Building ContentValues: fileName=$fileName, mime=video/mp4, relativePath=$relativePath")
+    // Step 3: Validate actual video container & playable video track BEFORE MediaStore insert
+    val validation = try {
+        assetValidator(sourceFile)
+    } catch (e: Exception) {
+        VideoAssetValidator.ValidationResult(
+            isValid = false,
+            errorMessage = "Video validation error: ${e.localizedMessage ?: e.javaClass.simpleName}"
+        )
+    }
+    if (!validation.isValid) {
+        val err = validation.errorMessage ?: "Video failed container validation before Gallery save."
+        Log.e(tag, "[Step 3/8] $err")
+        return Result.failure(GalleryExportException(GalleryExportError.INVALID_VIDEO_ASSET, err))
+    }
+
+    val cleanTitle = sanitizeExportFileToken(projectTitle, fallback = "StoryForge_Video")
+    val timeStamp = SimpleDateFormat("yyyy_MM_dd_HHmmss", Locale.US).format(Date())
+    val fileName = displayNameOverride?.takeIf { it.isNotBlank() }
+        ?: "StoryForge_${cleanTitle}_$timeStamp.mp4"
+    val relativePath = GALLERY_RELATIVE_PATH
+
+    // Step 4: Build ContentValues
     val values = ContentValues().apply {
         put(MediaStore.Video.Media.DISPLAY_NAME, fileName)
         put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
@@ -607,40 +1175,47 @@ fun saveVideoToMediaStore(context: Context, sourceFile: File, projectTitle: Stri
         put(MediaStore.Video.Media.DATE_MODIFIED, System.currentTimeMillis() / 1000)
         put(MediaStore.Video.Media.DATE_TAKEN, System.currentTimeMillis())
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        if (sdkInt >= Build.VERSION_CODES.Q) {
             put(MediaStore.Video.Media.RELATIVE_PATH, relativePath)
             put(MediaStore.Video.Media.IS_PENDING, 1)
         }
     }
 
-    // Step 3 & 4: Insert into MediaStore and get content Uri
+    // Step 5: Insert into MediaStore and verify non-null content Uri
     val collectionUri = MediaStore.Video.Media.EXTERNAL_CONTENT_URI
-    Log.d(tag, "[Step 3/8] Inserting into MediaStore: collection=$collectionUri")
     val contentUri = try {
-        context.contentResolver.insert(collectionUri, values)
+        resolver.insert(collectionUri, values)
     } catch (e: Exception) {
-        Log.e(tag, "[Step 3/8] Exception during MediaStore.insert", e)
-        return Result.failure(e)
+        Log.e(tag, "[Step 5/8] Exception during MediaStore.insert", e)
+        return Result.failure(
+            GalleryExportException(
+                GalleryExportError.MEDIASTORE_INSERT_FAILED,
+                "Failed to create Gallery entry: ${e.localizedMessage ?: e.javaClass.simpleName}",
+                e
+            )
+        )
     }
 
     if (contentUri == null) {
-        val err = "MediaStore.insert returned null content Uri. Please verify storage permissions."
-        Log.e(tag, "[Step 4/8] $err")
-        return Result.failure(IllegalStateException(err))
+        val err = "MediaStore.insert returned null content Uri. Verify storage availability and permissions."
+        Log.e(tag, "[Step 5/8] $err")
+        return Result.failure(GalleryExportException(GalleryExportError.MEDIASTORE_INSERT_FAILED, err))
     }
-    Log.d(tag, "[Step 4/8] MediaStore inserted successfully, returned contentUri=$contentUri")
 
-    // Step 5: Write MP4 bytes to returned content:// Uri & sync file descriptor
-    var bytesCopied: Long = 0
+    // Step 6: Write MP4 bytes to returned content:// Uri, sync FD, verify exact byte count
+    var bytesCopied = 0L
     try {
-        val pfd = context.contentResolver.openFileDescriptor(contentUri, "w")
-            ?: throw IllegalStateException("Cannot open file descriptor for MediaStore Uri: $contentUri")
+        val pfd = resolver.openFileDescriptor(contentUri, "w")
+            ?: throw GalleryExportException(
+                GalleryExportError.MEDIASTORE_WRITE_FAILED,
+                "Cannot open output file descriptor for MediaStore Uri: $contentUri"
+            )
 
         pfd.use { parcelFd ->
             val fd = parcelFd.fileDescriptor
             FileOutputStream(fd).use { outStream ->
                 FileInputStream(sourceFile).use { inStream ->
-                    bytesCopied = inStream.copyTo(outStream)
+                    bytesCopied = inStream.copyTo(outStream, bufferSize = COPY_BUFFER_SIZE_BYTES)
                 }
                 outStream.flush()
                 try {
@@ -650,61 +1225,97 @@ fun saveVideoToMediaStore(context: Context, sourceFile: File, projectTitle: Stri
                 }
             }
         }
-        Log.d(tag, "[Step 5/8] Successfully wrote $bytesCopied bytes & synced FD to MediaStore Uri: $contentUri")
-    } catch (e: Exception) {
-        Log.e(tag, "[Step 5/8] Failed to write bytes to MediaStore Uri: $contentUri", e)
-        try { context.contentResolver.delete(contentUri, null, null) } catch (_: Exception) {}
+    } catch (e: GalleryExportException) {
+        Log.e(tag, "[Step 6/8] ${e.message}", e)
+        safeDeleteMediaStoreRow(resolver, contentUri)
         return Result.failure(e)
+    } catch (e: Exception) {
+        Log.e(tag, "[Step 6/8] Failed to write bytes to MediaStore Uri: $contentUri", e)
+        safeDeleteMediaStoreRow(resolver, contentUri)
+        return Result.failure(
+            GalleryExportException(
+                GalleryExportError.MEDIASTORE_WRITE_FAILED,
+                "Failed writing video bytes to Gallery: ${e.localizedMessage ?: e.javaClass.simpleName}",
+                e
+            )
+        )
     }
 
-    if (bytesCopied <= 0) {
-        try { context.contentResolver.delete(contentUri, null, null) } catch (_: Exception) {}
-        val err = "Wrote 0 bytes into MediaStore Uri $contentUri"
-        Log.e(tag, err)
-        return Result.failure(IllegalStateException(err))
+    if (bytesCopied <= 0L || bytesCopied != sourceLength) {
+        safeDeleteMediaStoreRow(resolver, contentUri)
+        val err = "Gallery write byte mismatch: wrote $bytesCopied bytes, expected $sourceLength bytes."
+        Log.e(tag, "[Step 6/8] $err")
+        return Result.failure(GalleryExportException(GalleryExportError.BYTE_COUNT_MISMATCH, err))
     }
 
-    // Step 6: Verify ContentResolver stream, file size, and MIME type
-    Log.d(tag, "[Step 6/8] Verifying written MediaStore content stream & metadata...")
+    // Step 7: Verify ContentResolver stream readability and MIME type
     try {
-        val canRead = context.contentResolver.openInputStream(contentUri)?.use { testIn ->
+        val stream = resolver.openInputStream(contentUri)
+            ?: throw GalleryExportException(
+                GalleryExportError.MEDIASTORE_VERIFICATION_FAILED,
+                "Cannot open saved MediaStore stream for verification: $contentUri"
+            )
+        val canRead = stream.use { testIn ->
             val buf = ByteArray(1024)
             testIn.read(buf) > 0
-        } ?: false
-
+        }
         if (!canRead) {
-            try { context.contentResolver.delete(contentUri, null, null) } catch (_: Exception) {}
-            val err = "Cannot read back written bytes from MediaStore Uri: $contentUri"
-            Log.e(tag, err)
-            return Result.failure(IllegalStateException(err))
+            throw GalleryExportException(
+                GalleryExportError.MEDIASTORE_VERIFICATION_FAILED,
+                "Saved MediaStore video stream returned no readable bytes."
+            )
         }
 
-        val type = context.contentResolver.getType(contentUri) ?: "video/mp4"
-        if (!type.startsWith("video/")) {
-            try { context.contentResolver.delete(contentUri, null, null) } catch (_: Exception) {}
-            val err = "Invalid MIME type returned: $type (expected video/mp4)"
-            Log.e(tag, err)
-            return Result.failure(IllegalStateException(err))
+        val mimeType = resolver.getType(contentUri)
+        if (mimeType != null && !mimeType.startsWith("video/")) {
+            throw GalleryExportException(
+                GalleryExportError.MEDIASTORE_VERIFICATION_FAILED,
+                "Unexpected Gallery MIME type '$mimeType' (expected video/*)."
+            )
         }
-    } catch (e: Exception) {
-        try { context.contentResolver.delete(contentUri, null, null) } catch (_: Exception) {}
-        Log.e(tag, "[Step 6/8] Stream verification failed", e)
+    } catch (e: GalleryExportException) {
+        safeDeleteMediaStoreRow(resolver, contentUri)
         return Result.failure(e)
+    } catch (e: Exception) {
+        safeDeleteMediaStoreRow(resolver, contentUri)
+        return Result.failure(
+            GalleryExportException(
+                GalleryExportError.MEDIASTORE_VERIFICATION_FAILED,
+                "Gallery stream verification failed: ${e.localizedMessage ?: e.javaClass.simpleName}",
+                e
+            )
+        )
     }
 
-    // Step 7: Only after successful verification set IS_PENDING = 0
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-        Log.d(tag, "[Step 7/8] Setting IS_PENDING = 0 to make video immediately visible in Gallery...")
+    // Step 8: Finalize IS_PENDING = 0 (API 29+) and verify row metadata
+    if (sdkInt >= Build.VERSION_CODES.Q) {
         val updateValues = ContentValues().apply {
             put(MediaStore.Video.Media.IS_PENDING, 0)
         }
-        val rows = context.contentResolver.update(contentUri, updateValues, null, null)
-        Log.d(tag, "[Step 7/8] MediaStore IS_PENDING updated successfully, rowsUpdated=$rows")
+        val rowsUpdated = try {
+            resolver.update(contentUri, updateValues, null, null)
+        } catch (e: Exception) {
+            safeDeleteMediaStoreRow(resolver, contentUri)
+            return Result.failure(
+                GalleryExportException(
+                    GalleryExportError.MEDIASTORE_FINALIZE_FAILED,
+                    "Failed finalizing Gallery entry (IS_PENDING): ${e.localizedMessage ?: e.javaClass.simpleName}",
+                    e
+                )
+            )
+        }
+        if (rowsUpdated <= 0) {
+            safeDeleteMediaStoreRow(resolver, contentUri)
+            return Result.failure(
+                GalleryExportException(
+                    GalleryExportError.MEDIASTORE_FINALIZE_FAILED,
+                    "Failed finalizing Gallery entry: IS_PENDING update modified 0 rows."
+                )
+            )
+        }
     }
 
-    // Step 8: Query MediaStore and verify the saved row
-    Log.d(tag, "[Step 8/8] Querying MediaStore to confirm final gallery row...")
-    var verifiedSize: Long = -1
+    var verifiedSize = -1L
     var verifiedDisplayName: String? = null
     try {
         val projection = arrayOf(
@@ -712,20 +1323,36 @@ fun saveVideoToMediaStore(context: Context, sourceFile: File, projectTitle: Stri
             MediaStore.Video.Media.DISPLAY_NAME,
             MediaStore.Video.Media.SIZE
         )
-        context.contentResolver.query(contentUri, projection, null, null, null)?.use { cursor ->
-            if (cursor.moveToFirst()) {
-                val sizeIdx = cursor.getColumnIndex(MediaStore.Video.Media.SIZE)
-                val nameIdx = cursor.getColumnIndex(MediaStore.Video.Media.DISPLAY_NAME)
-                if (sizeIdx >= 0) verifiedSize = cursor.getLong(sizeIdx)
-                if (nameIdx >= 0) verifiedDisplayName = cursor.getString(nameIdx)
+        resolver.query(contentUri, projection, null, null, null)?.use { cursor ->
+            if (!cursor.moveToFirst()) {
+                safeDeleteMediaStoreRow(resolver, contentUri)
+                return Result.failure(
+                    GalleryExportException(
+                        GalleryExportError.MEDIASTORE_VERIFICATION_FAILED,
+                        "Finalized MediaStore entry could not be queried back from Gallery."
+                    )
+                )
             }
+            val sizeIdx = cursor.getColumnIndex(MediaStore.Video.Media.SIZE)
+            val nameIdx = cursor.getColumnIndex(MediaStore.Video.Media.DISPLAY_NAME)
+            if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) verifiedSize = cursor.getLong(sizeIdx)
+            if (nameIdx >= 0 && !cursor.isNull(nameIdx)) verifiedDisplayName = cursor.getString(nameIdx)
         }
     } catch (e: Exception) {
         Log.w(tag, "[Step 8/8] MediaStore query verification warning: ${e.message}")
     }
 
-    Log.i(tag, "[Step 8/8] GALLERY SAVE VERIFIED: contentUri=$contentUri | verifiedSize=$verifiedSize bytes | verifiedName=$verifiedDisplayName | relativePath=$relativePath")
+    if (verifiedSize > 0L && verifiedSize != sourceLength) {
+        safeDeleteMediaStoreRow(resolver, contentUri)
+        val err = "Finalized MediaStore SIZE mismatch: row reports $verifiedSize bytes, expected $sourceLength bytes."
+        Log.e(tag, "[Step 8/8] $err")
+        return Result.failure(GalleryExportException(GalleryExportError.BYTE_COUNT_MISMATCH, err))
+    }
 
+    Log.i(
+        tag,
+        "[Step 8/8] GALLERY SAVE VERIFIED: contentUri=$contentUri | verifiedSize=$verifiedSize bytes | written=$bytesCopied bytes | name=$verifiedDisplayName"
+    )
     return Result.success(contentUri)
 }
 
@@ -765,7 +1392,8 @@ data class ExportJobData(
     val progress: Int = 0,
     val statusMessage: String = "Queued",
     val outputGalleryUri: String? = null,
-    val timestamp: Long = System.currentTimeMillis()
+    val timestamp: Long = System.currentTimeMillis(),
+    val projectId: String = ""
 )
 
 enum class ExportJobStatus {

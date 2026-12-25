@@ -1,6 +1,7 @@
 package com.example.domain.engine
 
 import android.content.Context
+import androidx.room.withTransaction
 import com.example.domain.db.AppDatabase
 import com.example.domain.db.EnvironmentProfileEntity
 import com.example.domain.db.ProductionShotEntity
@@ -124,24 +125,27 @@ class ProductionExecutionEngine(private val context: Context? = null) {
                     updatedAt = shot.updatedAt
                 )
             }
-            database.productionShotDao().insertShots(shotEntities)
-
-            envProfiles.forEach { env ->
-                database.environmentProfileDao().insertProfile(
-                    EnvironmentProfileEntity(
-                        id = env.id,
-                        sceneId = env.sceneId,
-                        locationName = env.locationName,
-                        architecture = env.architecture,
-                        weather = env.weather,
-                        timeOfDay = env.timeOfDay,
-                        lightingDirection = env.lightingDirection,
-                        colorPaletteHex = env.colorPaletteHex,
-                        backgroundElements = env.backgroundElements,
-                        atmosphere = env.atmosphere,
-                        cameraLanguage = env.cameraLanguage
-                    )
+            val envEntities = envProfiles.map { env ->
+                EnvironmentProfileEntity(
+                    id = env.id,
+                    sceneId = env.sceneId,
+                    locationName = env.locationName,
+                    architecture = env.architecture,
+                    weather = env.weather,
+                    timeOfDay = env.timeOfDay,
+                    lightingDirection = env.lightingDirection,
+                    colorPaletteHex = env.colorPaletteHex,
+                    backgroundElements = env.backgroundElements,
+                    atmosphere = env.atmosphere,
+                    cameraLanguage = env.cameraLanguage
                 )
+            }
+
+            database.withTransaction {
+                database.productionShotDao().insertShots(shotEntities)
+                envEntities.forEach { entity ->
+                    database.environmentProfileDao().insertProfile(entity)
+                }
             }
         }
     }

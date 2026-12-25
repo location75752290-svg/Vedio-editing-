@@ -1,7 +1,7 @@
 package com.app.storyforge.data
 
 import android.content.Context
-import android.util.Log
+import com.example.domain.SecretManager as CanonicalSecretManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.*
@@ -11,8 +11,6 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.BufferedReader
-import java.io.InputStreamReader
 import java.util.concurrent.TimeUnit
 
 data class Story(
@@ -36,19 +34,10 @@ class StoryRepository(private val context: Context) {
         .build()
 
     /**
-     * Reads the Gemini API key from assets/secrets_gemini.json
+     * Reads the Gemini API key from assets/secrets_gemini.json via canonical SecretManager.
      */
     private fun getApiKey(): String {
-        return try {
-            val jsonString = context.assets.open("secrets_gemini.json").use { inputStream ->
-                BufferedReader(InputStreamReader(inputStream)).use { it.readText() }
-            }
-            val jsonObject = JSONObject(jsonString)
-            jsonObject.optString("gemini_api_key", "").trim()
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to read secrets_gemini.json: ${e.message}")
-            ""
-        }
+        return CanonicalSecretManager.getSecret(context, "secrets_gemini.json", "gemini_api_key").orEmpty()
     }
 
     /**
@@ -114,18 +103,20 @@ class StoryRepository(private val context: Context) {
         val requestBody = requestJson.toString()
             .toRequestBody("application/json; charset=utf-8".toMediaType())
 
-        val url = "$BASE_URL/$GEMINI_MODEL:generateContent?key=$apiKey"
+        val url = "$BASE_URL/$GEMINI_MODEL:generateContent"
 
         val request = Request.Builder()
             .url(url)
+            .header("x-goog-api-key", apiKey)
             .post(requestBody)
             .build()
 
-        val response = httpClient.newCall(request).execute()
-        val responseBodyString = response.body?.string()
-
-        if (!response.isSuccessful || responseBodyString.isNullOrEmpty()) {
-            throw RuntimeException("Gemini API call failed (HTTP ${response.code}): $responseBodyString")
+        val responseBodyString = httpClient.newCall(request).execute().use { response ->
+            val body = response.body?.string()
+            if (!response.isSuccessful || body.isNullOrEmpty()) {
+                throw RuntimeException("Gemini API call failed (HTTP ${response.code})")
+            }
+            body
         }
 
         parseStoryResponse(responseBodyString)

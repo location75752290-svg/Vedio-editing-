@@ -361,7 +361,11 @@ fun AiToolsScreen(
                             }
                             activeProject = project
                             isMasterBuilding = false
-                            Toast.makeText(context, "AI Master Agent generated ${project.steps.size} tasks & queued renders!", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(
+                                context,
+                                "Planned ${project.steps.size} step(s). Open Text-to-Video Studio or Video Editor to render real media.",
+                                Toast.LENGTH_LONG
+                            ).show()
                         }
                     },
                     enabled = !isMasterBuilding && masterPrompt.isNotBlank(),
@@ -1432,27 +1436,20 @@ fun WorkflowTemplateWorkspace(
         if (!isCompleted) {
             Button(
                 onClick = {
-                    scope.launch {
-                        isRunning = true
-                        toolList.forEach { tool ->
-                            com.example.engine.RenderQueue.add(
-                                com.example.engine.RenderJob(title = tool.title)
-                            )
-                        }
-                        for (i in toolList.indices) {
-                            currentStepIndex = i
-                            delay(1200)
-                        }
-                        isRunning = false
-                        isCompleted = true
-                    }
+                    isRunning = false
+                    isCompleted = true
+                    Toast.makeText(
+                        context,
+                        "Automated multi-tool workflow rendering is not yet connected. Run each tool individually in the Video Editor or Text-to-Video Studio.",
+                        Toast.LENGTH_LONG
+                    ).show()
                 },
                 enabled = !isRunning,
                 modifier = Modifier
                     .fillMaxWidth()
                     .testTag("run_workflow_button")
             ) {
-                Text(if (isRunning) "Processing Workflow Chain..." else "🚀 Execute Full $templateName Workflow")
+                Text("View $templateName Workflow Steps")
             }
         } else {
             GlassCard(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp)) {
@@ -1461,40 +1458,23 @@ fun WorkflowTemplateWorkspace(
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
                     Text(
-                        text = "🎉 $templateName Pipeline Rendered Successfully!",
+                        text = "$templateName Checklist Ready (Not Rendered)",
                         color = RadiantPink,
                         fontWeight = FontWeight.Bold,
                         fontSize = 14.sp
                     )
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
-                        text = "All ${toolList.size} AI processing steps executed & assembled on master timeline.",
+                        text = "No video was rendered automatically. All ${toolList.size} steps must be executed using the real tools inside Video Editor or Text-to-Video Studio.",
                         color = TextSecondary,
                         fontSize = 12.sp
                     )
                     Spacer(modifier = Modifier.height(12.dp))
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    OutlinedButton(
+                        onClick = { onClose() },
+                        modifier = Modifier.fillMaxWidth()
                     ) {
-                        OutlinedButton(
-                            onClick = {
-                                Toast.makeText(context, "Exporting $templateName project to gallery...", Toast.LENGTH_SHORT).show()
-                                onClose()
-                            },
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Text("Export")
-                        }
-                        Button(
-                            onClick = {
-                                val demoUri = com.example.engine.SampleVideoProvider.getOrCreateDemoVideoUri(context)
-                                onOpenEditor(demoUri, "${templateName.replace(" ", "_")}_Render.mp4")
-                            },
-                            modifier = Modifier.weight(1.2f)
-                        ) {
-                            Text("Open in Editor")
-                        }
+                        Text("Close")
                     }
                 }
             }
@@ -1577,9 +1557,15 @@ fun AiMasterAgentCard(
                                 currentStep = step
                                 progress = pct
                             }
-                            result.finalPath?.let { onVideoReady(it) } // CALLBACK
-                            currentStep = "✅ Video Ready!"
-                            progress = 100
+                            val realPath = result.finalPath
+                            if (result.isRendered && !realPath.isNullOrBlank()) {
+                                onVideoReady(realPath)
+                                currentStep = "✅ Video Ready!"
+                                progress = 100
+                            } else {
+                                currentStep = "Plan ready (${result.steps.size} steps). No video rendered yet."
+                                progress = 100
+                            }
                         } catch (e: Exception) {
                             errorMessage = e.localizedMessage ?: "Unknown error"
                             currentStep = "Failed"

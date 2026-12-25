@@ -23,33 +23,80 @@ android {
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
 
+  val releaseKeystorePath = providers.environmentVariable("KEYSTORE_PATH").orNull?.trim().orEmpty()
+  val releaseStorePassword = listOf("KEYSTORE_PASSWORD", "STORE_PASSWORD", "RELEASE_STORE_PASSWORD")
+    .firstNotNullOfOrNull { name -> providers.environmentVariable(name).orNull?.takeIf { it.isNotBlank() } }
+  val releaseKeyAlias = listOf("KEY_ALIAS", "RELEASE_KEY_ALIAS")
+    .firstNotNullOfOrNull { name -> providers.environmentVariable(name).orNull?.takeIf { it.isNotBlank() } }
+  val releaseKeyPassword = listOf("KEY_PASSWORD", "RELEASE_KEY_PASSWORD")
+    .firstNotNullOfOrNull { name -> providers.environmentVariable(name).orNull?.takeIf { it.isNotBlank() } }
+
+  val releaseKeystoreFile = releaseKeystorePath.takeIf { it.isNotEmpty() }?.let { file(it) }
+  val debugKeystoreCanonical = runCatching { file("${rootDir}/debug.keystore").canonicalFile }.getOrNull()
+  val releaseKeystoreCanonical = releaseKeystoreFile?.let { runCatching { it.canonicalFile }.getOrNull() }
+  val isDebugKeystoreTarget = releaseKeystoreFile?.let { candidate ->
+    candidate.name.equals("debug.keystore", ignoreCase = true) ||
+      (debugKeystoreCanonical != null && releaseKeystoreCanonical == debugKeystoreCanonical)
+  } ?: false
+  val isDebugKeyAlias = releaseKeyAlias?.equals("androiddebugkey", ignoreCase = true) == true
+  val isReleaseKeystoreValid = releaseKeystoreFile != null &&
+    releaseKeystoreFile.isFile &&
+    !isDebugKeystoreTarget
+
+  val missingReleaseSigningItems = buildList {
+    when {
+      releaseKeystorePath.isEmpty() -> add("KEYSTORE_PATH")
+      isDebugKeystoreTarget -> add("KEYSTORE_PATH (must not reference debug.keystore)")
+      !releaseKeystoreFile!!.isFile -> add("KEYSTORE_PATH (file not found)")
+    }
+    if (releaseStorePassword == null) {
+      add("KEYSTORE_PASSWORD / STORE_PASSWORD / RELEASE_STORE_PASSWORD")
+    }
+    when {
+      releaseKeyAlias == null -> add("KEY_ALIAS / RELEASE_KEY_ALIAS")
+      isDebugKeyAlias -> add("KEY_ALIAS (must not use androiddebugkey)")
+    }
+    if (releaseKeyPassword == null) {
+      add("KEY_PASSWORD / RELEASE_KEY_PASSWORD")
+    }
+  }
+
   signingConfigs {
     create("release") {
-      val envPath = System.getenv("KEYSTORE_PATH")?.let { file(it) }
-      val customKeystore = envPath?.takeIf { it.exists() }
-        ?: file("visioncutai_release.jks").takeIf { it.exists() }
-        ?: file("${rootDir}/visioncutai_release.jks").takeIf { it.exists() }
-        ?: file("my-release-key.jks").takeIf { it.exists() }
-        ?: file("${rootDir}/my-release-key.jks").takeIf { it.exists() }
-
-      if (customKeystore != null) {
-        storeFile = customKeystore
-        storePassword = System.getenv("KEYSTORE_PASSWORD")
-          ?: System.getenv("STORE_PASSWORD")
-          ?: System.getenv("RELEASE_STORE_PASSWORD")
-          ?: "Vc9#mK8\$wQ2!zL7*vP4^xR"
-        keyAlias = System.getenv("KEY_ALIAS")
-          ?: System.getenv("RELEASE_KEY_ALIAS")
-          ?: "upload"
-        keyPassword = System.getenv("KEY_PASSWORD")
-          ?: System.getenv("RELEASE_KEY_PASSWORD")
-          ?: storePassword
-      } else {
-        storeFile = file("${rootDir}/debug.keystore")
-        storePassword = "android"
-        keyAlias = "androiddebugkey"
-        keyPassword = "android"
+      if (isReleaseKeystoreValid &&
+        releaseStorePassword != null &&
+        releaseKeyAlias != null &&
+        !isDebugKeyAlias &&
+        releaseKeyPassword != null
+      ) {
+        storeFile = releaseKeystoreFile
+        storePassword = releaseStorePassword
+        keyAlias = releaseKeyAlias
+        keyPassword = releaseKeyPassword
       }
+    }
+  }
+
+  val appProjectPath = project.path
+  val releaseSigningTaskNames = setOf(
+    "validateSigningRelease",
+    "packageRelease",
+    "packageReleaseBundle",
+    "signReleaseBundle",
+    "assembleRelease",
+    "bundleRelease"
+  )
+  gradle.taskGraph.whenReady {
+    val requiresReleaseSigning = allTasks.any { task ->
+      task.project.path == appProjectPath && task.name in releaseSigningTaskNames
+    }
+    if (requiresReleaseSigning && missingReleaseSigningItems.isNotEmpty()) {
+      throw GradleException(
+        "Release signing is not configured. Missing or invalid: " +
+          missingReleaseSigningItems.joinToString(", ") +
+          ". Provide explicit release keystore credentials via environment variables. " +
+          "Fallback to debug.keystore is disabled."
+      )
     }
   }
 
@@ -61,7 +108,7 @@ android {
       proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
     }
     debug {
-      signingConfig = signingConfigs.getByName("release")
+      signingConfig = signingConfigs.getByName("debug")
     }
   }
 
@@ -84,6 +131,10 @@ secrets {
 }
 
 googleServices { missingGoogleServicesStrategy = MissingGoogleServicesStrategy.WARN }
+
+ksp {
+  arg("room.schemaLocation", "$projectDir/schemas")
+}
 
 // Some unused dependencies are commented out below instead of being removed.
 // This makes it easy to add them back in the future if needed.

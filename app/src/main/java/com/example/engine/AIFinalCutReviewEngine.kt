@@ -159,23 +159,23 @@ object AIFinalCutReviewEngine {
             )
         )
 
-        // 7. Black Frame & Transition Quality
+        // 7. Black Frame & Transition Quality (NOT VERIFIED)
         items.add(
             QualityAuditItem(
                 category = "Transitions",
-                status = QualityStatus.PASS,
-                title = "Clean Cutpoints (Zero Black Frames)",
-                details = "Inter-scene cross-dissolves and cuts verified with continuous audio crossfade."
+                status = QualityStatus.WARNING,
+                title = "Not Verified: Black-Frame Scan Unavailable",
+                details = "Inter-scene cutpoints and luminance levels are not decoded automatically prior to export."
             )
         )
 
-        // 8. Export Container & Resolution Settings
+        // 8. Export Container & Resolution Settings (NOT VERIFIED until render)
         items.add(
             QualityAuditItem(
                 category = "Export Settings",
-                status = QualityStatus.PASS,
-                title = "Broadcast Standard Profile",
-                details = "MP4 container, H.264 High Profile, AAC 48kHz Stereo, 16:9 / 9:16 target ready."
+                status = QualityStatus.WARNING,
+                title = "Not Verified: Codec Profile Checked at Export",
+                details = "Final MP4 container, codec, and audio settings are validated after Media3 Transformer finishes rendering."
             )
         )
 

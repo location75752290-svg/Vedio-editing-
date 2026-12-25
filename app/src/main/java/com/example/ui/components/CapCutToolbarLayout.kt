@@ -344,11 +344,11 @@ fun CapCutResolutionDialog(
 
                 // Frame Rate Section
                 Text(
-                    text = "FRAME RATE",
+                    text = "FRAME RATE (PREVIEW — SOURCE FPS EXPORTED)",
                     color = TextMuted,
-                    fontSize = 11.sp,
+                    fontSize = 10.sp,
                     fontWeight = FontWeight.ExtraBold,
-                    letterSpacing = 0.5.sp
+                    letterSpacing = 0.4.sp
                 )
                 Spacer(modifier = Modifier.height(8.dp))
                 Row(
@@ -384,7 +384,7 @@ fun CapCutResolutionDialog(
 
                 Spacer(modifier = Modifier.height(16.dp))
 
-                // Smart HDR Toggle
+                // Smart HDR Toggle (explicitly marked unavailable during export)
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -394,21 +394,22 @@ fun CapCutResolutionDialog(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Column {
+                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
                         Text(
-                            text = "Smart HDR / Vivid Tone",
-                            color = Color.White,
-                            fontSize = 13.sp,
+                            text = "Smart HDR / Vivid Tone (Not applied in export)",
+                            color = TextSecondary,
+                            fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold
                         )
                         Text(
-                            text = "Enhance dynamic range & contrast for Reels/TikTok",
+                            text = "HDR tone-mapping is not enabled in the current Media3 export pipeline",
                             color = TextMuted,
                             fontSize = 10.sp
                         )
                     }
                     Switch(
-                        checked = isHdrEnabled,
+                        checked = false,
+                        enabled = false,
                         onCheckedChange = onHdrToggle,
                         colors = SwitchDefaults.colors(
                             checkedThumbColor = Color.White,

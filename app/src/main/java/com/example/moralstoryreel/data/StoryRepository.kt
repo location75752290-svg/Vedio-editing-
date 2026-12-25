@@ -1,5 +1,6 @@
 package com.example.moralstoryreel.data
 
+import com.example.domain.SecretManager as CanonicalSecretManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
@@ -42,7 +43,7 @@ class StoryRepository {
     ): Result<MoralStory> = withContext(Dispatchers.IO) {
         try {
             val apiKey = SecretManager.getGeminiApiKey()
-            if (apiKey.isBlank() || apiKey == "MY_GEMINI_API_KEY") {
+            if (CanonicalSecretManager.isPlaceholder(apiKey)) {
                 return@withContext Result.failure(
                     IllegalStateException("Gemini API Key missing or invalid. Please configure it in Secrets.")
                 )
@@ -96,20 +97,22 @@ class StoryRepository {
             val mediaType = "application/json; charset=utf-8".toMediaType()
             val requestBody = jsonBody.toString().toRequestBody(mediaType)
 
-            val url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash:generateContent?key=$apiKey"
+            val url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash:generateContent"
 
             val request = Request.Builder()
                 .url(url)
+                .header("x-goog-api-key", apiKey)
                 .post(requestBody)
                 .build()
 
-            val response = client.newCall(request).execute()
-            val responseString = response.body?.string() ?: ""
-
-            if (!response.isSuccessful) {
-                return@withContext Result.failure(
-                    Exception("Gemini API Error ${response.code}: $responseString")
-                )
+            val responseString = client.newCall(request).execute().use { response ->
+                val body = response.body?.string() ?: ""
+                if (!response.isSuccessful) {
+                    return@withContext Result.failure(
+                        Exception("Gemini API Error HTTP ${response.code}")
+                    )
+                }
+                body
             }
 
             val jsonResp = JSONObject(responseString)
@@ -161,7 +164,9 @@ class StoryRepository {
 
             Result.success(story)
         } catch (e: Exception) {
-            Result.failure(e)
+            val safeMsg = CanonicalSecretManager.redactSensitive(e.message, SecretManager.getGeminiApiKey())
+                .ifBlank { "Story generation failed" }
+            Result.failure(Exception(safeMsg))
         }
     }
 }

@@ -3,8 +3,11 @@ package com.example.ui.screens
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.util.Log
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -112,10 +115,34 @@ import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
+import android.view.LayoutInflater
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.window.DialogProperties
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.example.R
 import com.example.domain.engine.BasicEditHistoryManager
 import com.example.domain.model.*
+import com.example.domain.repository.RepositoryResult
+import com.example.domain.repository.VisionCutRepository
 import com.example.engine.ExportMaster
+import com.example.engine.MediaUriManager
 import com.example.engine.ProFilterPipeline
+import com.example.ui.components.GallerySaveButton
+import com.example.ui.components.GallerySaveButtonState
+import com.example.ui.components.GallerySaveErrorDialog
+import com.example.ui.components.GallerySaveSuccessDialog
 import com.example.ui.components.basic_editor.*
 import com.example.ui.theme.*
 import kotlinx.coroutines.delay
@@ -131,21 +158,27 @@ fun BasicEditScreen(
     videoUri: Uri?,
     videoFileName: String,
     onNavigateBack: () -> Unit,
+    initialProjectId: String? = null,
+    repository: VisionCutRepository? = null,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
+    val lifecycleOwner = LocalLifecycleOwner.current
     val snackbarHostState = remember { SnackbarHostState() }
+    val repo = remember(repository, context) { repository ?: VisionCutRepository(context) }
 
-    BackHandler {
-        onNavigateBack()
+    val requestedProjectId = initialProjectId?.trim()?.takeIf { it.isNotEmpty() }
+    var activeProjectId by remember(requestedProjectId) {
+        mutableStateOf(requestedProjectId ?: "basic_${UUID.randomUUID().toString().take(12)}")
     }
+    var baselineSavedTimestampMs by remember(requestedProjectId) { mutableLongStateOf(0L) }
 
     // Default source clip setup
-    val initialClip = remember(videoUri) {
+    val initialClip = remember(requestedProjectId, videoUri, videoFileName) {
         BasicClipModel(
             id = "clip_1",
-            mediaUri = videoUri?.toString() ?: "",
+            mediaUri = if (requestedProjectId != null) "" else (videoUri?.toString() ?: ""),
             title = videoFileName.ifBlank { "Sample Video" },
             sourceDurationMs = 12000L,
             trimStartMs = 0L,
@@ -157,12 +190,16 @@ fun BasicEditScreen(
     }
 
     // Project & History State
-    var project by remember {
+    var project by remember(requestedProjectId) {
         mutableStateOf(
             BasicTimelineProject(
-                id = UUID.randomUUID().toString().take(8),
-                name = videoFileName.substringBeforeLast(".").ifBlank { "New Edit Project" },
-                videoClips = listOf(initialClip),
+                id = activeProjectId,
+                name = if (requestedProjectId != null) {
+                    "Untitled Basic Edit"
+                } else {
+                    videoFileName.substringBeforeLast(".").ifBlank { "New Edit Project" }
+                },
+                videoClips = if (requestedProjectId != null) emptyList() else listOf(initialClip),
                 audioClips = emptyList(),
                 textLayers = emptyList(),
                 stickerLayers = emptyList(),
@@ -171,9 +208,11 @@ fun BasicEditScreen(
         )
     }
 
-    val historyManager = remember { BasicEditHistoryManager().apply { recordState(project) } }
-    var canUndo by remember { mutableStateOf(false) }
-    var canRedo by remember { mutableStateOf(false) }
+    val historyManager = remember(requestedProjectId) {
+        BasicEditHistoryManager().apply { recordState(project) }
+    }
+    var canUndo by remember(requestedProjectId) { mutableStateOf(false) }
+    var canRedo by remember(requestedProjectId) { mutableStateOf(false) }
 
     fun updateProjectState(newProject: BasicTimelineProject) {
         project = newProject
@@ -183,41 +222,499 @@ fun BasicEditScreen(
     }
 
     // Active Selection & Active Tool
-    var selectedClipId by remember { mutableStateOf<String?>(initialClip.id) }
-    var selectedTextId by remember { mutableStateOf<String?>(null) }
-    var selectedStickerId by remember { mutableStateOf<String?>(null) }
+    var selectedClipId by remember(requestedProjectId) {
+        mutableStateOf<String?>(if (requestedProjectId != null) null else initialClip.id)
+    }
+    var selectedTextId by remember(requestedProjectId) { mutableStateOf<String?>(null) }
+    var selectedStickerId by remember(requestedProjectId) { mutableStateOf<String?>(null) }
     var activeTool by remember { mutableStateOf(BasicActiveTool.NONE) }
 
     // Playback State
     var isPlaying by remember { mutableStateOf(false) }
-    var currentPlayheadMs by remember { mutableLongStateOf(0L) }
-    var timelineZoom by remember { mutableFloatStateOf(1.0f) }
+    var currentPlayheadMs by remember(requestedProjectId) { mutableLongStateOf(0L) }
+    var timelineZoom by remember(requestedProjectId) { mutableFloatStateOf(1.0f) }
+
+    // Persistence, Recovery, Media Relink & Error State
+    var isProjectLoading by remember(requestedProjectId) { mutableStateOf(requestedProjectId != null) }
+    var isRecoveryCheckFinished by remember(requestedProjectId) { mutableStateOf(false) }
+    var allowAutoSave by remember(requestedProjectId) { mutableStateOf(requestedProjectId == null) }
+    var loadErrorMessage by remember(requestedProjectId) { mutableStateOf<String?>(null) }
+    var autosaveErrorMessage by remember(requestedProjectId) { mutableStateOf<String?>(null) }
+    var corruptDraftMessage by remember(requestedProjectId) { mutableStateOf<String?>(null) }
+    var corruptDraftRowId by remember(requestedProjectId) { mutableStateOf<String?>(null) }
+    var pendingRecoveryDraft by remember(requestedProjectId) { mutableStateOf<RecoverableBasicEditorDraft?>(null) }
+    var showDiscardDraftConfirm by remember { mutableStateOf(false) }
+    var showUnsavedExitDialog by remember { mutableStateOf(false) }
+    var showRenameDialog by remember { mutableStateOf(false) }
+    var renameInput by remember { mutableStateOf("") }
+    var missingMediaMessage by remember(requestedProjectId) { mutableStateOf<String?>(null) }
+    var showMissingMediaDialog by remember { mutableStateOf(false) }
+    var isManualSaving by remember { mutableStateOf(false) }
 
     // Export State
+    var gallerySaveState by remember { mutableStateOf(GallerySaveButtonState.IDLE) }
     var isExporting by remember { mutableStateOf(false) }
     var exportProgress by remember { mutableFloatStateOf(0f) }
     var exportStatusText by remember { mutableStateOf("") }
     var exportedSuccessDialog by remember { mutableStateOf(false) }
     var savedGalleryUri by remember { mutableStateOf<Uri?>(null) }
+    var savedFileSizeBytes by remember { mutableLongStateOf(0L) }
+    var savedDisplayName by remember { mutableStateOf("") }
     var exportErrorText by remember { mutableStateOf<String?>(null) }
+    var showExportErrorDialog by remember { mutableStateOf(false) }
 
     val selectedClip = project.videoClips.find { it.id == selectedClipId } ?: project.videoClips.firstOrNull()
+    val activeClipMediaUriString = selectedClip?.mediaUri?.takeIf { it.isNotBlank() }
+        ?: project.videoClips.firstOrNull()?.mediaUri?.takeIf { it.isNotBlank() }
+        ?: videoUri?.toString().orEmpty()
 
-    // ExoPlayer initialization
+    fun syncSelectedClip(targetProject: BasicTimelineProject) {
+        if (targetProject.videoClips.none { it.id == selectedClipId }) {
+            selectedClipId = targetProject.videoClips.firstOrNull()?.id
+        }
+    }
+
+    fun captureAutosaveState(): BasicEditorAutosaveState {
+        return BasicEditorAutosaveState(
+            schemaVersion = BasicEditorAutosaveState.CURRENT_BASIC_SCHEMA_VERSION,
+            project = project.copy(
+                id = activeProjectId,
+                currentPlayheadMs = currentPlayheadMs
+            ),
+            selectedClipId = selectedClipId,
+            selectedTextId = selectedTextId,
+            selectedStickerId = selectedStickerId,
+            timelineZoom = timelineZoom
+        )
+    }
+
+    fun normalizeComparableState(state: BasicEditorAutosaveState): BasicEditorAutosaveState {
+        return state.copy(
+            project = state.project.copy(
+                currentPlayheadMs = 0L,
+                lastModifiedMs = 0L
+            )
+        )
+    }
+
+    fun hasActiveEdits(target: BasicTimelineProject): Boolean {
+        if (target.audioClips.isNotEmpty() || target.textLayers.isNotEmpty() || target.stickerLayers.isNotEmpty()) {
+            return true
+        }
+        if (target.videoClips.size > 1) return true
+        val clip = target.videoClips.firstOrNull() ?: return false
+        return clip.trimStartMs > 0L ||
+            clip.trimEndMs < clip.sourceDurationMs ||
+            clip.speed != 1.0f ||
+            !clip.keepPitch ||
+            clip.volume != 1.0f ||
+            clip.isMuted ||
+            clip.fadeInDurationMs > 0L ||
+            clip.fadeOutDurationMs > 0L ||
+            clip.rotationDegrees != 0 ||
+            clip.flipHorizontal ||
+            clip.flipVertical ||
+            clip.cropPreset != CropAspectRatioPreset.ORIGINAL ||
+            clip.cropRect != CropNormalizedRect() ||
+            clip.filterPreset != BasicFilterPreset.ORIGINAL ||
+            clip.filterIntensity != 1.0f ||
+            !clip.adjustments.isDefault ||
+            clip.transitionIn != BasicTransitionType.NONE ||
+            clip.effects.any { it.isEnabled }
+    }
+
+    var lastSavedComparableState by remember(requestedProjectId) {
+        mutableStateOf(normalizeComparableState(captureAutosaveState()))
+    }
+    var lastAutosavedComparableState by remember(requestedProjectId) {
+        mutableStateOf<BasicEditorAutosaveState?>(null)
+    }
+
+    val currentComparableState = normalizeComparableState(
+        BasicEditorAutosaveState(
+            schemaVersion = BasicEditorAutosaveState.CURRENT_BASIC_SCHEMA_VERSION,
+            project = project.copy(id = activeProjectId),
+            selectedClipId = selectedClipId,
+            selectedTextId = selectedTextId,
+            selectedStickerId = selectedStickerId,
+            timelineZoom = timelineZoom
+        )
+    )
+    val hasUnsavedChanges = allowAutoSave &&
+        !isProjectLoading &&
+        isRecoveryCheckFinished &&
+        pendingRecoveryDraft == null &&
+        currentComparableState != lastSavedComparableState
+
+    fun applyLoadedState(
+        loaded: BasicEditorAutosaveState,
+        markAsSavedBaseline: Boolean,
+        savedTimestampMs: Long
+    ) {
+        val loadedProject = loaded.project.copy(id = loaded.project.id.ifBlank { activeProjectId })
+        activeProjectId = loadedProject.id
+        project = loadedProject
+        selectedClipId = loaded.selectedClipId?.takeIf { id -> loadedProject.videoClips.any { it.id == id } }
+            ?: loadedProject.videoClips.firstOrNull()?.id
+        selectedTextId = loaded.selectedTextId?.takeIf { id -> loadedProject.textLayers.any { it.id == id } }
+        selectedStickerId = loaded.selectedStickerId?.takeIf { id -> loadedProject.stickerLayers.any { it.id == id } }
+        timelineZoom = loaded.timelineZoom.coerceIn(0.5f, 2.5f)
+        currentPlayheadMs = loadedProject.currentPlayheadMs.coerceAtLeast(0L)
+        historyManager.clear()
+        historyManager.recordState(loadedProject)
+        canUndo = false
+        canRedo = false
+        val normalized = normalizeComparableState(
+            BasicEditorAutosaveState(
+                schemaVersion = BasicEditorAutosaveState.CURRENT_BASIC_SCHEMA_VERSION,
+                project = loadedProject,
+                selectedClipId = selectedClipId,
+                selectedTextId = selectedTextId,
+                selectedStickerId = selectedStickerId,
+                timelineZoom = timelineZoom
+            )
+        )
+        if (markAsSavedBaseline) {
+            baselineSavedTimestampMs = savedTimestampMs
+            lastSavedComparableState = normalized
+            lastAutosavedComparableState = null
+        } else {
+            baselineSavedTimestampMs = savedTimestampMs
+            lastAutosavedComparableState = normalized
+        }
+    }
+
+    suspend fun performManualSave(navigateBackAfterSave: Boolean = false): Boolean {
+        if (isManualSaving || !allowAutoSave || isProjectLoading) return false
+        isManualSaving = true
+        val snapshot = captureAutosaveState()
+        val result = repo.saveBasicEditorUserProject(snapshot)
+        isManualSaving = false
+        return when (result) {
+            is RepositoryResult.Success -> {
+                baselineSavedTimestampMs = result.data.lastModifiedMs
+                lastSavedComparableState = normalizeComparableState(snapshot)
+                lastAutosavedComparableState = null
+                autosaveErrorMessage = null
+                snackbarHostState.showSnackbar("Basic Edit project saved")
+                if (navigateBackAfterSave) {
+                    onNavigateBack()
+                }
+                true
+            }
+            is RepositoryResult.Error -> {
+                autosaveErrorMessage = result.message
+                snackbarHostState.showSnackbar(result.message)
+                false
+            }
+        }
+    }
+
+    fun handleBackAction() {
+        if (hasUnsavedChanges) {
+            showUnsavedExitDialog = true
+        } else {
+            onNavigateBack()
+        }
+    }
+
+    BackHandler {
+        handleBackAction()
+    }
+
+    // Relink media picker preserving all edits & metadata
+    val relinkMediaLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { pickedUri: Uri? ->
+        if (pickedUri != null) {
+            coroutineScope.launch {
+                val persisted = MediaUriManager.persistOrCopyMediaUri(context, pickedUri, "video")
+                val effectiveUri = persisted.effectiveUri
+                val meta = MediaUriManager.probeMediaMetadata(context, effectiveUri)
+                val targetClipId = selectedClipId ?: project.videoClips.firstOrNull()?.id
+                val updatedClips = if (project.videoClips.isEmpty()) {
+                    listOf(
+                        BasicClipModel(
+                            id = "clip_1",
+                            mediaUri = effectiveUri.toString(),
+                            title = meta?.displayName ?: videoFileName.ifBlank { "Relinked Video" },
+                            sourceDurationMs = meta?.durationMs?.takeIf { it > 0L } ?: 12000L,
+                            trimStartMs = 0L,
+                            trimEndMs = meta?.durationMs?.takeIf { it > 0L } ?: 12000L,
+                            width = meta?.width?.takeIf { it > 0 } ?: 1920,
+                            height = meta?.height?.takeIf { it > 0 } ?: 1080
+                        )
+                    )
+                } else {
+                    project.videoClips.map { clip ->
+                        if (clip.id == targetClipId || clip.mediaUri == activeClipMediaUriString) {
+                            clip.copy(
+                                mediaUri = effectiveUri.toString(),
+                                title = meta?.displayName?.ifBlank { clip.title } ?: clip.title,
+                                width = meta?.width?.takeIf { it > 0 } ?: clip.width,
+                                height = meta?.height?.takeIf { it > 0 } ?: clip.height
+                            )
+                        } else clip
+                    }
+                }
+                updateProjectState(project.copy(videoClips = updatedClips))
+                selectedClipId = selectedClipId ?: updatedClips.firstOrNull()?.id
+                missingMediaMessage = null
+                showMissingMediaDialog = false
+                snackbarHostState.showSnackbar("Media relinked with edits preserved")
+            }
+        }
+    }
+
+    // 1. Load saved project & check crash recovery
+    LaunchedEffect(requestedProjectId) {
+        isProjectLoading = requestedProjectId != null
+        loadErrorMessage = null
+        corruptDraftMessage = null
+        corruptDraftRowId = null
+        pendingRecoveryDraft = null
+
+        when (
+            val loadRes = repo.getBasicEditorProjectState(
+                projectId = requestedProjectId,
+                excludeNewProjectId = if (requestedProjectId == null) activeProjectId else null
+            )
+        ) {
+            is RepositoryResult.Error -> {
+                if (requestedProjectId != null) {
+                    loadErrorMessage = loadRes.message
+                    allowAutoSave = false
+                } else {
+                    autosaveErrorMessage = loadRes.message
+                }
+            }
+            is RepositoryResult.Success -> {
+                val payload = loadRes.data
+                if (payload.savedState != null) {
+                    applyLoadedState(
+                        loaded = payload.savedState,
+                        markAsSavedBaseline = true,
+                        savedTimestampMs = payload.savedLastModifiedMs
+                    )
+                    allowAutoSave = true
+                } else if (requestedProjectId != null && (payload.recoverableDraft != null || payload.corruptDraftMessage != null)) {
+                    activeProjectId = requestedProjectId
+                    allowAutoSave = payload.corruptDraftMessage == null
+                }
+
+                if (payload.corruptDraftMessage != null) {
+                    corruptDraftMessage = payload.corruptDraftMessage
+                    corruptDraftRowId = payload.corruptDraftRowId
+                }
+                if (payload.recoverableDraft != null) {
+                    pendingRecoveryDraft = payload.recoverableDraft
+                }
+            }
+        }
+        isProjectLoading = false
+        isRecoveryCheckFinished = true
+    }
+
+    // 2. Keep clip media metadata in sync & validate URI readability WITHOUT overwriting loaded/recovered edits
+    LaunchedEffect(activeClipMediaUriString, isProjectLoading, isRecoveryCheckFinished, pendingRecoveryDraft) {
+        if (isProjectLoading || !isRecoveryCheckFinished || pendingRecoveryDraft != null) return@LaunchedEffect
+        if (project.videoClips.isEmpty()) return@LaunchedEffect
+
+        val uriString = activeClipMediaUriString
+        if (uriString.isBlank()) {
+            missingMediaMessage = "Video file missing or unselected. Relink to continue editing preview."
+            return@LaunchedEffect
+        }
+
+        val validation = MediaUriManager.validateMediaUri(context, uriString)
+        if (!validation.isAccessible) {
+            missingMediaMessage = validation.message
+            return@LaunchedEffect
+        }
+
+        missingMediaMessage = null
+        val parsedUri = runCatching { Uri.parse(uriString) }.getOrNull() ?: return@LaunchedEffect
+        val metadata = MediaUriManager.probeMediaMetadata(context, parsedUri)
+        val first = project.videoClips.firstOrNull() ?: return@LaunchedEffect
+        val isUntrimmedDefault = first.sourceDurationMs == 12000L && first.trimStartMs == 0L && first.trimEndMs == 12000L
+        val shouldUpdateMeta = metadata != null && first.mediaUri == uriString &&
+            ((metadata.durationMs > 0L && isUntrimmedDefault) ||
+                (metadata.width > 0 && metadata.height > 0 && first.width == 1920 && first.height == 1080))
+        if (shouldUpdateMeta && metadata != null) {
+            val updated = project.videoClips.mapIndexed { idx, clip ->
+                if (idx == 0) {
+                    val realDuration = metadata.durationMs.takeIf { it > 0L }
+                    val realWidth = metadata.width.takeIf { it > 0 } ?: clip.width
+                    val realHeight = metadata.height.takeIf { it > 0 } ?: clip.height
+                    clip.copy(
+                        sourceDurationMs = realDuration ?: clip.sourceDurationMs,
+                        trimEndMs = if (realDuration != null && isUntrimmedDefault) realDuration else clip.trimEndMs,
+                        width = realWidth,
+                        height = realHeight
+                    )
+                } else clip
+            }
+            val wasClean = !hasUnsavedChanges
+            project = project.copy(videoClips = updated)
+            if (wasClean) {
+                lastSavedComparableState = normalizeComparableState(captureAutosaveState())
+            }
+        }
+    }
+
+    // 3. Project-scoped debounced autosave
+    LaunchedEffect(
+        allowAutoSave,
+        isProjectLoading,
+        isRecoveryCheckFinished,
+        pendingRecoveryDraft,
+        currentComparableState
+    ) {
+        if (!allowAutoSave || isProjectLoading || !isRecoveryCheckFinished || pendingRecoveryDraft != null) {
+            return@LaunchedEffect
+        }
+        if (currentComparableState == lastSavedComparableState) return@LaunchedEffect
+        if (currentComparableState == lastAutosavedComparableState) return@LaunchedEffect
+        if (project.videoClips.isEmpty() && project.audioClips.isEmpty() && project.textLayers.isEmpty() && project.stickerLayers.isEmpty()) {
+            return@LaunchedEffect
+        }
+
+        delay(1200L)
+        val snapshot = captureAutosaveState()
+        val normSnap = normalizeComparableState(snapshot)
+        when (val saveRes = repo.saveBasicEditorAutoDraft(snapshot, baselineSavedTimestampMs)) {
+            is RepositoryResult.Success -> {
+                lastAutosavedComparableState = normSnap
+                autosaveErrorMessage = null
+            }
+            is RepositoryResult.Error -> {
+                autosaveErrorMessage = saveRes.message
+                Log.w("BasicEditScreen", "Basic Editor autosave failed: ${saveRes.message}", saveRes.cause)
+            }
+        }
+    }
+
+    // 4. Lifecycle ON_STOP flush
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP &&
+                allowAutoSave &&
+                !isProjectLoading &&
+                isRecoveryCheckFinished &&
+                pendingRecoveryDraft == null &&
+                hasUnsavedChanges
+            ) {
+                val snapshot = captureAutosaveState()
+                val normSnap = normalizeComparableState(snapshot)
+                coroutineScope.launch {
+                    when (val saveRes = repo.saveBasicEditorAutoDraft(snapshot, baselineSavedTimestampMs)) {
+                        is RepositoryResult.Success -> {
+                            lastAutosavedComparableState = normSnap
+                            autosaveErrorMessage = null
+                        }
+                        is RepositoryResult.Error -> {
+                            autosaveErrorMessage = saveRes.message
+                            Log.w("BasicEditScreen", "ON_STOP flush failed: ${saveRes.message}", saveRes.cause)
+                        }
+                    }
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    // Honest Gallery export trigger: validates real media URI and never claims edits were encoded
+    fun triggerSaveToGallery() {
+        if (isExporting || gallerySaveState == GallerySaveButtonState.SAVING) return
+        val uriString = activeClipMediaUriString
+        if (uriString.isBlank()) {
+            gallerySaveState = GallerySaveButtonState.FAILURE
+            exportErrorText = "Export failed: no accessible source video is linked to this project. Relink a video before exporting."
+            showExportErrorDialog = true
+            return
+        }
+
+        isExporting = true
+        gallerySaveState = GallerySaveButtonState.SAVING
+        exportProgress = 0.05f
+        exportStatusText = "Validating source video..."
+        savedGalleryUri = null
+        exportErrorText = null
+        showExportErrorDialog = false
+
+        coroutineScope.launch {
+            val validation = MediaUriManager.validateMediaUri(context, uriString)
+            if (!validation.isAccessible) {
+                isExporting = false
+                gallerySaveState = GallerySaveButtonState.FAILURE
+                exportErrorText = "Export failed: ${validation.message}. Relink the video before exporting."
+                showExportErrorDialog = true
+                missingMediaMessage = validation.message
+                return@launch
+            }
+
+            if (hasActiveEdits(project)) {
+                isExporting = false
+                gallerySaveState = GallerySaveButtonState.FAILURE
+                exportErrorText = "Basic Editor does not yet encode trims, filters, text, stickers, or FX into a rendered MP4. Use the Save Project button to preserve all edits safely."
+                showExportErrorDialog = true
+                return@launch
+            }
+
+            val exportMaster = ExportMaster.getInstance(context)
+            val result = exportMaster.exportAndSaveToGallery(
+                projectTitle = project.name,
+                inputUriString = uriString,
+                resolution = "Source Copy",
+                framerate = "Original",
+                codec = "Original Stream",
+                filterName = "Original"
+            ) { progress, status ->
+                exportProgress = progress
+                exportStatusText = status
+            }
+
+            isExporting = false
+            if (result.success && result.contentUri != null) {
+                gallerySaveState = GallerySaveButtonState.SUCCESS
+                savedGalleryUri = result.contentUri
+                savedFileSizeBytes = result.fileSizeBytes
+                savedDisplayName = result.displayName
+                exportedSuccessDialog = true
+                snackbarHostState.showSnackbar("Original source copy saved to Gallery")
+            } else {
+                gallerySaveState = GallerySaveButtonState.FAILURE
+                val err = result.errorMessage ?: "Export failed unexpectedly"
+                exportErrorText = err
+                showExportErrorDialog = true
+                snackbarHostState.showSnackbar("Save failed: $err")
+            }
+        }
+    }
+
+    // ExoPlayer initialization & reactive URI binding
     val exoPlayer = remember {
         ExoPlayer.Builder(context).build().apply {
             repeatMode = Player.REPEAT_MODE_OFF
         }
     }
 
-    DisposableEffect(videoUri) {
-        if (videoUri != null) {
-            val mediaItem = MediaItem.fromUri(videoUri)
-            exoPlayer.setMediaItem(mediaItem)
-            exoPlayer.prepare()
-        }
+    DisposableEffect(Unit) {
         onDispose {
             exoPlayer.release()
+        }
+    }
+
+    LaunchedEffect(activeClipMediaUriString, missingMediaMessage) {
+        if (activeClipMediaUriString.isNotBlank() && missingMediaMessage == null) {
+            runCatching {
+                val mediaItem = MediaItem.fromUri(Uri.parse(activeClipMediaUriString))
+                exoPlayer.setMediaItem(mediaItem)
+                exoPlayer.prepare()
+            }
+        } else {
+            runCatching { exoPlayer.clearMediaItems() }
         }
     }
 
@@ -247,150 +744,154 @@ fun BasicEditScreen(
     Scaffold(
         snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
-            // Dark Obsidian Top App Bar
-            Row(
+            // Dark Obsidian Top App Bar + Save to Gallery Strip
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .statusBarsPadding()
                     .background(ObsidianBackground)
                     .border(1.dp, GlassBorder)
-                    .padding(horizontal = 8.dp, vertical = 6.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    IconButton(
-                        onClick = onNavigateBack,
-                        modifier = Modifier.testTag("basic_editor_back_button")
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 4.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.weight(1f)
                     ) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = TextPrimary)
+                        IconButton(
+                            onClick = { handleBackAction() },
+                            modifier = Modifier.testTag("basic_editor_back_button")
+                        ) {
+                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = TextPrimary)
+                        }
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .minimumInteractiveComponentSize()
+                                .clickable {
+                                    renameInput = project.name
+                                    showRenameDialog = true
+                                }
+                                .testTag("basic_title_edit_trigger")
+                        ) {
+                            Text(
+                                text = project.name,
+                                color = TextPrimary,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 14.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = if (hasUnsavedChanges) "Unsaved changes • Basic Toolkit" else "Basic Editing Toolkit",
+                                color = if (hasUnsavedChanges) RadiantPink else ElectricBlue,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 10.sp,
+                                maxLines = 1
+                            )
+                        }
                     }
-                    Column {
-                        Text(
-                            text = project.name,
-                            color = TextPrimary,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 14.sp,
-                            maxLines = 1
-                        )
-                        Text(
-                            text = "Basic Editing Toolkit",
-                            color = ElectricBlue,
-                            fontWeight = FontWeight.SemiBold,
-                            fontSize = 10.sp
-                        )
+
+                    // Header Action Buttons
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(
+                            onClick = {
+                                val undone = historyManager.undo(project)
+                                if (undone != null) {
+                                    project = undone
+                                    syncSelectedClip(undone)
+                                    canUndo = historyManager.canUndo()
+                                    canRedo = historyManager.canRedo()
+                                    coroutineScope.launch { snackbarHostState.showSnackbar("Action undone") }
+                                }
+                            },
+                            enabled = canUndo,
+                            modifier = Modifier.testTag("top_bar_undo")
+                        ) {
+                            Icon(
+                                Icons.AutoMirrored.Filled.Undo,
+                                contentDescription = "Undo",
+                                tint = if (canUndo) ElectricBlue else TextMuted.copy(alpha = 0.3f)
+                            )
+                        }
+
+                        IconButton(
+                            onClick = {
+                                val redone = historyManager.redo(project)
+                                if (redone != null) {
+                                    project = redone
+                                    syncSelectedClip(redone)
+                                    canUndo = historyManager.canUndo()
+                                    canRedo = historyManager.canRedo()
+                                    coroutineScope.launch { snackbarHostState.showSnackbar("Action redone") }
+                                }
+                            },
+                            enabled = canRedo,
+                            modifier = Modifier.testTag("top_bar_redo")
+                        ) {
+                            Icon(
+                                Icons.AutoMirrored.Filled.Redo,
+                                contentDescription = "Redo",
+                                tint = if (canRedo) RadiantPink else TextMuted.copy(alpha = 0.3f)
+                            )
+                        }
+
+                        IconButton(
+                            onClick = {
+                                activeTool = if (activeTool == BasicActiveTool.INSPECTOR) BasicActiveTool.NONE else BasicActiveTool.INSPECTOR
+                            },
+                            modifier = Modifier.testTag("top_bar_inspector")
+                        ) {
+                            Icon(
+                                Icons.Default.Info,
+                                contentDescription = "Clip Details",
+                                tint = if (activeTool == BasicActiveTool.INSPECTOR) ElectricBlue else TextSecondary
+                            )
+                        }
+
+                        IconButton(
+                            onClick = { coroutineScope.launch { performManualSave(navigateBackAfterSave = false) } },
+                            enabled = allowAutoSave && !isProjectLoading && !isManualSaving,
+                            modifier = Modifier.testTag("basic_save_project_button")
+                        ) {
+                            Icon(
+                                Icons.Default.Save,
+                                contentDescription = "Save Project",
+                                tint = if (allowAutoSave && !isProjectLoading) ElectricBlue else TextMuted.copy(alpha = 0.35f)
+                            )
+                        }
                     }
                 }
 
-                // Header Action Buttons
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    // Undo
-                    IconButton(
-                        onClick = {
-                            val undone = historyManager.undo(project)
-                            if (undone != null) {
-                                project = undone
-                                canUndo = historyManager.canUndo()
-                                canRedo = historyManager.canRedo()
-                                coroutineScope.launch { snackbarHostState.showSnackbar("Action undone") }
-                            }
-                        },
-                        enabled = canUndo,
-                        modifier = Modifier.testTag("top_bar_undo")
-                    ) {
-                        Icon(
-                            Icons.AutoMirrored.Filled.Undo,
-                            contentDescription = "Undo",
-                            tint = if (canUndo) ElectricBlue else TextMuted.copy(alpha = 0.3f)
-                        )
-                    }
-
-                    // Redo
-                    IconButton(
-                        onClick = {
-                            val redone = historyManager.redo(project)
-                            if (redone != null) {
-                                project = redone
-                                canUndo = historyManager.canUndo()
-                                canRedo = historyManager.canRedo()
-                                coroutineScope.launch { snackbarHostState.showSnackbar("Action redone") }
-                            }
-                        },
-                        enabled = canRedo,
-                        modifier = Modifier.testTag("top_bar_redo")
-                    ) {
-                        Icon(
-                            Icons.AutoMirrored.Filled.Redo,
-                            contentDescription = "Redo",
-                            tint = if (canRedo) RadiantPink else TextMuted.copy(alpha = 0.3f)
-                        )
-                    }
-
-                    // Clip Details Inspector Trigger
-                    IconButton(
-                        onClick = {
-                            activeTool = if (activeTool == BasicActiveTool.INSPECTOR) BasicActiveTool.NONE else BasicActiveTool.INSPECTOR
-                        },
-                        modifier = Modifier.testTag("top_bar_inspector")
-                    ) {
-                        Icon(
-                            Icons.Default.Info,
-                            contentDescription = "Clip Details",
-                            tint = if (activeTool == BasicActiveTool.INSPECTOR) ElectricBlue else TextSecondary
-                        )
-                    }
-
-                    // Export Master Button
-                    Button(
-                        onClick = {
-                            if (isExporting) return@Button
-                            isExporting = true
-                            exportProgress = 0.05f
-                            exportStatusText = "Initiating export pipeline..."
-                            savedGalleryUri = null
-                            exportErrorText = null
-
-                            coroutineScope.launch {
-                                val exportMaster = ExportMaster.getInstance(context)
-                                val filterOrEffectsDesc = if (selectedClip?.effects?.isNotEmpty() == true) {
-                                    selectedClip.effects.filter { it.isEnabled }.joinToString(", ") { it.type.displayName }
-                                } else {
-                                    selectedClip?.filterPreset?.displayName ?: "Original"
-                                }
-                                val result = exportMaster.exportAndSaveToGallery(
-                                    projectTitle = project.name,
-                                    inputUriString = videoUri?.toString() ?: "",
-                                    resolution = "1080p Full HD",
-                                    framerate = "60fps (Smooth)",
-                                    codec = "H.264 (AVC)",
-                                    filterName = filterOrEffectsDesc
-                                ) { progress, status ->
-                                    exportProgress = progress
-                                    exportStatusText = status
-                                }
-
-                                isExporting = false
-                                if (result.success && result.contentUri != null) {
-                                    savedGalleryUri = result.contentUri
-                                    exportedSuccessDialog = true
-                                    snackbarHostState.showSnackbar("Video saved to Gallery: Movies/VisionCut AI/")
-                                } else {
-                                    val err = result.errorMessage ?: "Export failed unexpectedly"
-                                    exportErrorText = err
-                                    snackbarHostState.showSnackbar("Export failed: $err")
-                                }
-                            }
-                        },
-                        colors = ButtonDefaults.buttonColors(containerColor = ElectricBlue),
-                        shape = RoundedCornerShape(8.dp),
-                        modifier = Modifier
-                            .height(34.dp)
-                            .testTag("basic_export_button")
-                    ) {
-                        Icon(Icons.Default.IosShare, contentDescription = "Export", tint = Color.Black, modifier = Modifier.size(14.dp))
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text("Export", color = Color.Black, fontWeight = FontWeight.Bold, fontSize = 12.sp)
-                    }
+                // Compact Save to Gallery Action Strip (never hides editor tools)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(CharcoalSurface.copy(alpha = 0.85f))
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    val activeFxCount = selectedClip?.effects?.count { it.isEnabled } ?: 0
+                    Text(
+                        text = "1080p • H.264 • ${if (activeFxCount > 0) "$activeFxCount Pro FX" else (selectedClip?.filterPreset?.displayName ?: "Original")}",
+                        color = TextSecondary,
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f).padding(end = 8.dp)
+                    )
+                    GallerySaveButton(
+                        state = gallerySaveState,
+                        progress = exportProgress,
+                        onClick = { triggerSaveToGallery() },
+                        testTag = "basic_save_to_gallery_button"
+                    )
                 }
             }
         },
@@ -402,13 +903,116 @@ fun BasicEditScreen(
                 .fillMaxSize()
                 .padding(paddingValues)
         ) {
-            // 1. TOP: VIDEO PREVIEW CANVAS
+            if (loadErrorMessage != null) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(RadiantPink.copy(alpha = 0.2f))
+                        .padding(horizontal = 12.dp, vertical = 8.dp)
+                        .testTag("basic_load_error_banner"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(Icons.Default.Warning, contentDescription = null, tint = RadiantPink, modifier = Modifier.size(18.dp))
+                    Text(
+                        text = loadErrorMessage ?: "Unable to load project",
+                        color = TextPrimary,
+                        fontSize = 12.sp,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+            if (autosaveErrorMessage != null) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(RadiantPink.copy(alpha = 0.16f))
+                        .padding(horizontal = 12.dp, vertical = 6.dp)
+                        .testTag("basic_autosave_error_banner"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(Icons.Default.Warning, contentDescription = null, tint = RadiantPink, modifier = Modifier.size(16.dp))
+                    Text(
+                        text = autosaveErrorMessage ?: "Autosave error",
+                        color = TextPrimary,
+                        fontSize = 11.sp,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(onClick = { coroutineScope.launch { performManualSave(navigateBackAfterSave = false) } }) {
+                        Text("Retry", color = ElectricBlue, fontSize = 11.sp)
+                    }
+                    IconButton(onClick = { autosaveErrorMessage = null }) {
+                        Icon(Icons.Default.Close, contentDescription = "Dismiss autosave error", tint = TextMuted, modifier = Modifier.size(16.dp))
+                    }
+                }
+            }
+            if (corruptDraftMessage != null) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(Color(0xFF4A3400))
+                        .padding(horizontal = 12.dp, vertical = 6.dp)
+                        .testTag("basic_corrupt_draft_banner"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(Icons.Default.Warning, contentDescription = null, tint = Color(0xFFFFB300), modifier = Modifier.size(16.dp))
+                    Text(
+                        text = corruptDraftMessage ?: "Corrupted draft detected",
+                        color = Color.White,
+                        fontSize = 11.sp,
+                        modifier = Modifier.weight(1f)
+                    )
+                    val badId = corruptDraftRowId
+                    if (badId != null) {
+                        TextButton(
+                            onClick = {
+                                corruptDraftMessage = null
+                                corruptDraftRowId = null
+                                coroutineScope.launch { repo.discardAutoDraft(badId) }
+                            }
+                        ) {
+                            Text("Remove Draft", color = Color(0xFFFFB300), fontSize = 11.sp)
+                        }
+                    }
+                }
+            }
+            if (missingMediaMessage != null && !isProjectLoading) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(CharcoalSurfaceVariant)
+                        .padding(horizontal = 12.dp, vertical = 6.dp)
+                        .testTag("basic_missing_media_banner"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(Icons.Default.FolderOpen, contentDescription = null, tint = RadiantPink, modifier = Modifier.size(16.dp))
+                    Text(
+                        text = missingMediaMessage ?: "Video missing or inaccessible",
+                        color = TextPrimary,
+                        fontSize = 11.sp,
+                        modifier = Modifier.weight(1f),
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    TextButton(
+                        onClick = { relinkMediaLauncher.launch(arrayOf("video/*")) },
+                        modifier = Modifier.testTag("basic_relink_media_button")
+                    ) {
+                        Text("Relink", color = ElectricBlue, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+            // 1. TOP: VIDEO PREVIEW CANVAS (TextureView keeps Compose clipping & z-order intact)
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(0.42f)
+                    .weight(1f)
                     .background(Color.Black)
-                    .clip(RoundedCornerShape(bottomStart = 12.dp, bottomEnd = 12.dp)),
+                    .clip(RoundedCornerShape(bottomStart = 12.dp, bottomEnd = 12.dp))
+                    .clipToBounds(),
                 contentAlignment = Alignment.Center
             ) {
                 // Video Surface with Transformations & 50 Pro Effects
@@ -429,6 +1033,7 @@ fun BasicEditScreen(
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
+                            .clipToBounds()
                             .graphicsLayer {
                                 rotationZ = clip.rotationDegrees.toFloat() + evaluatedEffects.rotationZ
                                 scaleX = (if (clip.flipHorizontal) -1f else 1f) * evaluatedEffects.scaleX
@@ -440,9 +1045,14 @@ fun BasicEditScreen(
                     ) {
                         AndroidView(
                             factory = { ctx ->
-                                PlayerView(ctx).apply {
+                                (LayoutInflater.from(ctx).inflate(R.layout.texture_player_view, null) as PlayerView).apply {
                                     player = exoPlayer
                                     useController = false
+                                }
+                            },
+                            update = { view ->
+                                if (view.player !== exoPlayer) {
+                                    view.player = exoPlayer
                                 }
                             },
                             modifier = Modifier
@@ -667,11 +1277,11 @@ fun BasicEditScreen(
                 }
             }
 
-            // 2. MIDDLE: MULTI-TRACK TIMELINE
+            // 2. MIDDLE: MULTI-TRACK TIMELINE (Always visible)
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(0.30f)
+                    .height(124.dp)
                     .background(CharcoalSurface)
                     .border(1.dp, GlassBorder)
             ) {
@@ -847,14 +1457,20 @@ fun BasicEditScreen(
                 }
             }
 
-            // 3. BOTTOM: ACTIVE TOOL PANEL OR TOOLBAR
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(0.28f)
-                    .background(CharcoalSurface)
-            ) {
-                when (activeTool) {
+            // 3. BOTTOM: ACTIVE TOOL PANEL (scrollable, above toolbar) + ALWAYS-VISIBLE TOOLBAR
+            if (activeTool != BasicActiveTool.NONE) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 260.dp)
+                        .background(CharcoalSurface)
+                        .border(1.dp, GlassBorder)
+                        .then(
+                            if (activeTool == BasicActiveTool.EFFECTS) Modifier
+                            else Modifier.verticalScroll(rememberScrollState())
+                        )
+                ) {
+                    when (activeTool) {
                     BasicActiveTool.TRIM -> {
                         selectedClip?.let { clip ->
                             BasicTrimTool(
@@ -1132,198 +1748,353 @@ fun BasicEditScreen(
                         }
                     }
 
-                    BasicActiveTool.NONE -> {
-                        // Main Horizontally Scrollable Basic Editing Toolbar
-                        BasicEditorToolbar(
-                            activeTool = activeTool,
-                            canUndo = canUndo,
-                            canRedo = canRedo,
-                            onSelectTool = { tool -> activeTool = tool },
-                            onQuickSplit = {
-                                activeTool = BasicActiveTool.SPLIT
-                            },
-                            onQuickDuplicate = {
-                                selectedClip?.let { clip ->
-                                    val duplicate = clip.copy(
-                                        id = UUID.randomUUID().toString().take(8),
-                                        title = "${clip.title} (Copy)",
-                                        timelineStartMs = clip.timelineStartMs + clip.trimmedDurationMs
-                                    )
-                                    val updatedClips = project.videoClips + duplicate
-                                    updateProjectState(project.copy(videoClips = updatedClips))
-                                    coroutineScope.launch { snackbarHostState.showSnackbar("Duplicated '${clip.title}'") }
-                                }
-                            },
-                            onQuickDelete = {
-                                selectedClip?.let { clip ->
-                                    if (project.videoClips.size > 1) {
-                                        val updatedClips = project.videoClips.filter { it.id != clip.id }
-                                        updateProjectState(project.copy(videoClips = updatedClips))
-                                        selectedClipId = updatedClips.first().id
-                                        coroutineScope.launch { snackbarHostState.showSnackbar("Clip deleted (Undo available)") }
-                                    } else {
-                                        coroutineScope.launch { snackbarHostState.showSnackbar("Cannot delete the only video clip") }
-                                    }
-                                }
-                            },
-                            onQuickToggleMute = {
-                                selectedClip?.let { clip ->
-                                    val updatedClips = project.videoClips.map {
-                                        if (it.id == clip.id) it.copy(isMuted = !it.isMuted) else it
-                                    }
-                                    updateProjectState(project.copy(videoClips = updatedClips))
-                                    coroutineScope.launch {
-                                        snackbarHostState.showSnackbar(if (!clip.isMuted) "Muted clip" else "Unmuted clip")
-                                    }
-                                }
-                            },
-                            onQuickFlip = {
-                                selectedClip?.let { clip ->
-                                    val updatedClips = project.videoClips.map {
-                                        if (it.id == clip.id) it.copy(flipHorizontal = !it.flipHorizontal) else it
-                                    }
-                                    updateProjectState(project.copy(videoClips = updatedClips))
-                                }
-                            },
-                            onUndo = {
-                                val undone = historyManager.undo(project)
-                                if (undone != null) {
-                                    project = undone
-                                    canUndo = historyManager.canUndo()
-                                    canRedo = historyManager.canRedo()
-                                }
-                            },
-                            onRedo = {
-                                val redone = historyManager.redo(project)
-                                if (redone != null) {
-                                    project = redone
-                                    canUndo = historyManager.canUndo()
-                                    canRedo = historyManager.canRedo()
-                                }
-                            }
-                        )
-                    }
+                    BasicActiveTool.NONE -> Unit
+                }
                 }
             }
+
+            // Always-visible bottom Basic Editing Toolbar (never hidden when a tool is open)
+            BasicEditorToolbar(
+                activeTool = activeTool,
+                canUndo = canUndo,
+                canRedo = canRedo,
+                onSelectTool = { tool ->
+                    activeTool = if (activeTool == tool) BasicActiveTool.NONE else tool
+                },
+                onQuickSplit = {
+                    activeTool = if (activeTool == BasicActiveTool.SPLIT) BasicActiveTool.NONE else BasicActiveTool.SPLIT
+                },
+                onQuickDuplicate = {
+                    selectedClip?.let { clip ->
+                        val duplicate = clip.copy(
+                            id = UUID.randomUUID().toString().take(8),
+                            title = "${clip.title} (Copy)",
+                            timelineStartMs = clip.timelineStartMs + clip.trimmedDurationMs
+                        )
+                        val updatedClips = project.videoClips + duplicate
+                        updateProjectState(project.copy(videoClips = updatedClips))
+                        coroutineScope.launch { snackbarHostState.showSnackbar("Duplicated '${clip.title}'") }
+                    }
+                },
+                onQuickDelete = {
+                    selectedClip?.let { clip ->
+                        if (project.videoClips.size > 1) {
+                            val updatedClips = project.videoClips.filter { it.id != clip.id }
+                            updateProjectState(project.copy(videoClips = updatedClips))
+                            selectedClipId = updatedClips.first().id
+                            coroutineScope.launch { snackbarHostState.showSnackbar("Clip deleted (Undo available)") }
+                        } else {
+                            coroutineScope.launch { snackbarHostState.showSnackbar("Cannot delete the only video clip") }
+                        }
+                    }
+                },
+                onQuickToggleMute = {
+                    selectedClip?.let { clip ->
+                        val updatedClips = project.videoClips.map {
+                            if (it.id == clip.id) it.copy(isMuted = !it.isMuted) else it
+                        }
+                        updateProjectState(project.copy(videoClips = updatedClips))
+                        coroutineScope.launch {
+                            snackbarHostState.showSnackbar(if (!clip.isMuted) "Muted clip" else "Unmuted clip")
+                        }
+                    }
+                },
+                onQuickFlip = {
+                    selectedClip?.let { clip ->
+                        val updatedClips = project.videoClips.map {
+                            if (it.id == clip.id) it.copy(flipHorizontal = !it.flipHorizontal) else it
+                        }
+                        updateProjectState(project.copy(videoClips = updatedClips))
+                    }
+                },
+                onUndo = {
+                    val undone = historyManager.undo(project)
+                    if (undone != null) {
+                        project = undone
+                        syncSelectedClip(undone)
+                        canUndo = historyManager.canUndo()
+                        canRedo = historyManager.canRedo()
+                    }
+                },
+                onRedo = {
+                    val redone = historyManager.redo(project)
+                    if (redone != null) {
+                        project = redone
+                        syncSelectedClip(redone)
+                        canUndo = historyManager.canUndo()
+                        canRedo = historyManager.canRedo()
+                    }
+                }
+            )
         }
     }
 
-    // Gallery Save Success Dialog with Open Video & Share buttons
+    // Shared verified Gallery Save Success Dialog (Open Video, Share, Done)
     if (exportedSuccessDialog && savedGalleryUri != null) {
-        val uri = savedGalleryUri!!
+        GallerySaveSuccessDialog(
+            contentUri = savedGalleryUri!!,
+            fileSizeBytes = savedFileSizeBytes,
+            displayName = savedDisplayName,
+            onDismiss = { exportedSuccessDialog = false }
+        )
+    }
+
+    // Shared Gallery Save Error Dialog (Real error reason + Retry)
+    if (showExportErrorDialog && exportErrorText != null) {
+        GallerySaveErrorDialog(
+            errorMessage = exportErrorText ?: "Unknown error",
+            onRetry = { triggerSaveToGallery() },
+            onDismiss = { showExportErrorDialog = false }
+        )
+    }
+
+    // Rename Project Dialog
+    if (showRenameDialog) {
         AlertDialog(
-            onDismissRequest = { exportedSuccessDialog = false },
-            containerColor = ObsidianCard,
-            icon = {
-                Icon(Icons.Default.CheckCircle, contentDescription = null, tint = EmeraldGreen, modifier = Modifier.size(44.dp))
-            },
-            title = {
-                Text("Video Saved to Gallery ✅", color = TextPrimary, fontWeight = FontWeight.Bold)
-            },
+            onDismissRequest = { showRenameDialog = false },
+            properties = DialogProperties(usePlatformDefaultWidth = false),
+            modifier = Modifier
+                .widthIn(max = 420.dp)
+                .padding(horizontal = 24.dp),
+            containerColor = CharcoalSurface,
+            title = { Text("Rename Basic Edit", color = TextPrimary, fontWeight = FontWeight.Bold) },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text(
-                        "Your exported MP4 video has been physically written and verified with Android MediaStore.",
-                        color = TextSecondary,
-                        fontSize = 13.sp
-                    )
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(CharcoalSurface, RoundedCornerShape(8.dp))
-                            .padding(12.dp)
-                    ) {
-                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text("Location:", color = TextMuted, fontSize = 11.sp)
-                            Text("Movies / VisionCut AI", color = ElectricBlue, fontSize = 13.sp, fontWeight = FontWeight.Bold)
-                            Spacer(modifier = Modifier.height(2.dp))
-                            Text("URI: $uri", color = TextMuted, fontSize = 10.sp, maxLines = 2)
-                            Text("Status: IS_PENDING = 0 (Ready in Gallery & Photos)", color = EmeraldGreen, fontSize = 11.sp)
-                        }
-                    }
-                }
+                OutlinedTextField(
+                    value = renameInput,
+                    onValueChange = { renameInput = it },
+                    singleLine = true,
+                    label = { Text("Project Name", color = TextMuted) },
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedTextColor = TextPrimary,
+                        unfocusedTextColor = TextPrimary,
+                        focusedBorderColor = ElectricBlue,
+                        unfocusedBorderColor = GlassBorder
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("basic_rename_input")
+                )
             },
             confirmButton = {
                 Button(
                     onClick = {
-                        exportedSuccessDialog = false
-                        val viewIntent = Intent(Intent.ACTION_VIEW).apply {
-                            setDataAndType(uri, "video/mp4")
-                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        val trimmed = renameInput.trim()
+                        if (trimmed.isNotBlank()) {
+                            updateProjectState(project.copy(name = trimmed))
                         }
-                        try {
-                            context.startActivity(Intent.createChooser(viewIntent, "Open Video with..."))
-                        } catch (e: Exception) {
-                            Toast.makeText(context, "Cannot open video player: ${e.message}", Toast.LENGTH_SHORT).show()
-                        }
+                        showRenameDialog = false
                     },
-                    colors = ButtonDefaults.buttonColors(containerColor = ElectricBlue),
-                    modifier = Modifier.testTag("dialog_open_saved_video")
+                    colors = ButtonDefaults.buttonColors(containerColor = ElectricBlue)
                 ) {
-                    Icon(Icons.Default.Movie, contentDescription = null, modifier = Modifier.size(16.dp), tint = Color.Black)
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Text("Open Video", color = Color.Black, fontWeight = FontWeight.Bold)
+                    Text("Rename", color = Color.Black, fontWeight = FontWeight.Bold)
                 }
             },
             dismissButton = {
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    OutlinedButton(
-                        onClick = {
-                            val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                                type = "video/mp4"
-                                putExtra(Intent.EXTRA_STREAM, uri)
-                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                            }
-                            try {
-                                context.startActivity(Intent.createChooser(shareIntent, "Share Video via..."))
-                            } catch (e: Exception) {
-                                Toast.makeText(context, "Cannot share video: ${e.message}", Toast.LENGTH_SHORT).show()
-                            }
-                        }
-                    ) {
-                        Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(14.dp), tint = RadiantPink)
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text("Share", color = RadiantPink, fontSize = 12.sp)
-                    }
-                    TextButton(onClick = { exportedSuccessDialog = false }) {
-                        Text("Done", color = TextSecondary)
-                    }
+                OutlinedButton(onClick = { showRenameDialog = false }) {
+                    Text("Cancel", color = TextMuted)
                 }
             }
         )
     }
 
-    // Export Error Dialog
-    if (exportErrorText != null) {
+    // Crash Recovery Dialog (Basic Editor)
+    val pendingRecovery = pendingRecoveryDraft
+    if (pendingRecovery != null) {
         AlertDialog(
-            onDismissRequest = { exportErrorText = null },
-            containerColor = ObsidianCard,
+            onDismissRequest = { /* Force explicit Restore or Discard */ },
+            properties = DialogProperties(usePlatformDefaultWidth = false),
+            modifier = Modifier
+                .widthIn(max = 420.dp)
+                .padding(horizontal = 24.dp)
+                .testTag("basic_recovery_dialog"),
+            containerColor = CharcoalSurface,
             title = {
-                Text("Gallery Save Failed ❌", color = RadiantPink, fontWeight = FontWeight.Bold)
+                Text(
+                    text = "Recover Unsaved Basic Edits?",
+                    color = ElectricBlue,
+                    fontSize = 17.sp,
+                    fontWeight = FontWeight.Bold
+                )
             },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        "An error occurred while rendering or verifying the MediaStore record:",
-                        color = TextSecondary,
-                        fontSize = 13.sp
-                    )
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(CharcoalSurface, RoundedCornerShape(8.dp))
-                            .padding(10.dp)
-                    ) {
-                        Text(exportErrorText ?: "Unknown error", color = RadiantPink, fontSize = 12.sp)
-                    }
-                }
+                Text(
+                    text = "An autosaved draft for \"${pendingRecovery.state.project.name}\" (${pendingRecovery.state.project.videoClips.size} clip(s)) was found. Restore it or discard the temporary draft?",
+                    color = TextMuted,
+                    fontSize = 13.sp
+                )
             },
             confirmButton = {
                 Button(
-                    onClick = { exportErrorText = null },
+                    onClick = {
+                        val restoredState = pendingRecovery.state
+                        applyLoadedState(
+                            loaded = restoredState,
+                            markAsSavedBaseline = false,
+                            savedTimestampMs = pendingRecovery.savedProjectTimestampMs
+                        )
+                        pendingRecoveryDraft = null
+                        allowAutoSave = true
+                        coroutineScope.launch {
+                            val clipUri = restoredState.project.videoClips.firstOrNull()?.mediaUri.orEmpty()
+                            if (clipUri.isNotBlank()) {
+                                val check = MediaUriManager.validateMediaUri(context, clipUri)
+                                if (!check.isAccessible) {
+                                    missingMediaMessage = check.message
+                                    showMissingMediaDialog = true
+                                }
+                            }
+                            snackbarHostState.showSnackbar("Recovered unsaved Basic Edits")
+                        }
+                    },
+                    modifier = Modifier.testTag("basic_restore_draft_button"),
+                    colors = ButtonDefaults.buttonColors(containerColor = ElectricBlue)
+                ) {
+                    Text("Restore", color = Color.Black, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                OutlinedButton(
+                    onClick = { showDiscardDraftConfirm = true },
+                    modifier = Modifier.testTag("basic_discard_draft_button")
+                ) {
+                    Text("Discard", color = RadiantPink)
+                }
+            }
+        )
+    }
+
+    if (showDiscardDraftConfirm && pendingRecovery != null) {
+        AlertDialog(
+            onDismissRequest = { showDiscardDraftConfirm = false },
+            properties = DialogProperties(usePlatformDefaultWidth = false),
+            modifier = Modifier
+                .widthIn(max = 400.dp)
+                .padding(horizontal = 24.dp)
+                .testTag("basic_discard_confirm_dialog"),
+            containerColor = CharcoalSurface,
+            title = {
+                Text("Discard Recovery Draft?", color = RadiantPink, fontSize = 17.sp, fontWeight = FontWeight.Bold)
+            },
+            text = {
+                Text(
+                    text = "Discarding deletes only the temporary autosave draft. Any saved Basic Edit project remains untouched.",
+                    color = TextMuted,
+                    fontSize = 13.sp
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val rowId = pendingRecovery.draftRowId
+                        showDiscardDraftConfirm = false
+                        pendingRecoveryDraft = null
+                        coroutineScope.launch {
+                            when (val res = repo.discardAutoDraft(rowId)) {
+                                is RepositoryResult.Error -> autosaveErrorMessage = res.message
+                                is RepositoryResult.Success -> autosaveErrorMessage = null
+                            }
+                        }
+                    },
                     colors = ButtonDefaults.buttonColors(containerColor = RadiantPink)
                 ) {
-                    Text("Dismiss", color = Color.White)
+                    Text("Confirm Discard", color = Color.White, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                OutlinedButton(onClick = { showDiscardDraftConfirm = false }) {
+                    Text("Keep Draft", color = TextMuted)
+                }
+            }
+        )
+    }
+
+    // Missing Media Dialog after recovery / failed validation
+    if (showMissingMediaDialog && missingMediaMessage != null) {
+        AlertDialog(
+            onDismissRequest = { showMissingMediaDialog = false },
+            properties = DialogProperties(usePlatformDefaultWidth = false),
+            modifier = Modifier
+                .widthIn(max = 420.dp)
+                .padding(horizontal = 24.dp)
+                .testTag("basic_missing_media_dialog"),
+            containerColor = CharcoalSurface,
+            title = {
+                Text("Video File Missing or Inaccessible", color = RadiantPink, fontSize = 17.sp, fontWeight = FontWeight.Bold)
+            },
+            text = {
+                Text(
+                    text = "${missingMediaMessage}. Your recovered edits remain preserved — relink a video file to restore preview playback.",
+                    color = TextMuted,
+                    fontSize = 13.sp
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = { relinkMediaLauncher.launch(arrayOf("video/*")) },
+                    colors = ButtonDefaults.buttonColors(containerColor = ElectricBlue)
+                ) {
+                    Text("Relink Video", color = Color.Black, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                OutlinedButton(onClick = { showMissingMediaDialog = false }) {
+                    Text("Keep Edits", color = TextMuted)
+                }
+            }
+        )
+    }
+
+    // Unsaved Changes Exit Prompt
+    if (showUnsavedExitDialog) {
+        AlertDialog(
+            onDismissRequest = { showUnsavedExitDialog = false },
+            properties = DialogProperties(usePlatformDefaultWidth = false),
+            modifier = Modifier
+                .widthIn(max = 420.dp)
+                .padding(horizontal = 24.dp)
+                .testTag("basic_unsaved_exit_dialog"),
+            containerColor = CharcoalSurface,
+            title = {
+                Text("Save changes?", color = TextPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+            },
+            text = {
+                Text(
+                    text = "You have unsaved Basic Editor edits. Save your project before leaving, or discard only the temporary autosave draft?",
+                    color = TextMuted,
+                    fontSize = 13.sp
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showUnsavedExitDialog = false
+                        coroutineScope.launch { performManualSave(navigateBackAfterSave = true) }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = ElectricBlue)
+                ) {
+                    Text("Save", color = Color.Black, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                Row {
+                    OutlinedButton(
+                        onClick = {
+                            showUnsavedExitDialog = false
+                            val currentId = activeProjectId
+                            coroutineScope.launch {
+                                repo.discardAutoDraft(
+                                    VisionCutRepository.autosaveDraftRowId(AutosaveEditorType.BASIC_EDITOR, currentId)
+                                )
+                                onNavigateBack()
+                            }
+                        }
+                    ) {
+                        Text("Don't Save", color = RadiantPink)
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    OutlinedButton(onClick = { showUnsavedExitDialog = false }) {
+                        Text("Cancel", color = TextMuted)
+                    }
                 }
             }
         )

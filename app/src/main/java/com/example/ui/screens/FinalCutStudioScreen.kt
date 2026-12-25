@@ -1,6 +1,9 @@
 package com.example.ui.screens
 
+import android.net.Uri
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.*
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -26,6 +29,13 @@ import androidx.compose.ui.unit.sp
 import com.example.domain.engine.AIFinalCutReviewEngine
 import com.example.domain.engine.FinalCutCommandCenter
 import com.example.domain.model.*
+import com.example.engine.ExportMaster
+import com.example.engine.hasLegacyGalleryWritePermission
+import com.example.engine.requiredGalleryWritePermission
+import com.example.ui.components.GallerySaveButton
+import com.example.ui.components.GallerySaveButtonState
+import com.example.ui.components.GallerySaveErrorDialog
+import com.example.ui.components.GallerySaveSuccessDialog
 import com.example.ui.components.GlassCard
 import com.example.ui.theme.*
 import kotlinx.coroutines.launch
@@ -38,6 +48,7 @@ import kotlinx.coroutines.launch
 @Composable
 fun FinalCutStudioScreen(
     projectId: String,
+    videoUri: Uri? = null,
     onNavigateBack: () -> Unit,
     onOpenComparison: () -> Unit = {},
     onOpenProductionReport: () -> Unit = {},
@@ -110,6 +121,77 @@ fun FinalCutStudioScreen(
     }
 
     var isAuditing by remember { mutableStateOf(false) }
+    var gallerySaveState by remember { mutableStateOf(GallerySaveButtonState.IDLE) }
+    var exportProgress by remember { mutableFloatStateOf(0f) }
+    var savedGalleryUri by remember { mutableStateOf<Uri?>(null) }
+    var savedFileSizeBytes by remember { mutableLongStateOf(0L) }
+    var savedDisplayName by remember { mutableStateOf("") }
+    var showSuccessDialog by remember { mutableStateOf(false) }
+    var exportErrorText by remember { mutableStateOf("") }
+    var showErrorDialog by remember { mutableStateOf(false) }
+
+    fun executeGallerySave(sourceUri: Uri) {
+        if (gallerySaveState == GallerySaveButtonState.SAVING) return
+        coroutineScope.launch {
+            gallerySaveState = GallerySaveButtonState.SAVING
+            exportProgress = 0f
+            val result = ExportMaster.getInstance(context).exportAndSaveToGallery(
+                projectTitle = brief.projectTitle,
+                inputUriString = sourceUri.toString(),
+                resolution = "Source Copy",
+                framerate = "Original",
+                codec = "Original Stream",
+                filterName = "Original",
+                onProgress = { progress, _ ->
+                    exportProgress = progress
+                }
+            )
+            if (result.success && result.contentUri != null) {
+                savedGalleryUri = result.contentUri
+                savedFileSizeBytes = result.fileSizeBytes
+                savedDisplayName = result.displayName
+                gallerySaveState = GallerySaveButtonState.SUCCESS
+                showSuccessDialog = true
+            } else {
+                exportErrorText = result.errorMessage ?: "Failed to verify video in MediaStore."
+                gallerySaveState = GallerySaveButtonState.FAILURE
+                showErrorDialog = true
+            }
+        }
+    }
+
+    val storagePermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            val currentUri = videoUri
+            if (currentUri != null) {
+                executeGallerySave(currentUri)
+            }
+        } else {
+            exportErrorText = "Storage permission is required to save videos to Gallery on Android 9 and below."
+            gallerySaveState = GallerySaveButtonState.FAILURE
+            showErrorDialog = true
+        }
+    }
+
+    fun triggerSaveToGallery() {
+        if (gallerySaveState == GallerySaveButtonState.SAVING) return
+        val sourceUri = videoUri
+        if (sourceUri == null) {
+            exportErrorText = "No source video is loaded to save to Gallery. Select a valid MP4 first."
+            gallerySaveState = GallerySaveButtonState.FAILURE
+            showErrorDialog = true
+            return
+        }
+        val legacyPermission = requiredGalleryWritePermission()
+        if (legacyPermission != null && !hasLegacyGalleryWritePermission(context)) {
+            storagePermissionLauncher.launch(legacyPermission)
+            return
+        }
+        executeGallerySave(sourceUri)
+    }
+
     var currentReview by remember {
         mutableStateOf(
             reviewEngine.executeFullReview(
@@ -337,50 +419,80 @@ fun FinalCutStudioScreen(
 
             // 4. Bottom Action Deck
             item {
-                Row(
+                Column(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Button(
-                        onClick = onOpenComparison,
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = CharcoalSurfaceVariant,
-                            contentColor = Color.White
-                        ),
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.weight(1f).height(44.dp).border(1.dp, Color(0xFF9D4EDD), RoundedCornerShape(12.dp))
-                    ) {
-                        Icon(Icons.Default.Compare, contentDescription = null, modifier = Modifier.size(16.dp), tint = Color(0xFF9D4EDD))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Compare Variants", fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                    }
+                    GallerySaveButton(
+                        state = gallerySaveState,
+                        progress = exportProgress,
+                        onClick = { triggerSaveToGallery() },
+                        modifier = Modifier.fillMaxWidth().height(48.dp),
+                        testTag = "final_cut_save_to_gallery_button"
+                    )
 
-                    Button(
-                        onClick = {
-                            coroutineScope.launch {
-                                val gate = commandCenter.evaluateQualityGate(sampleShots, emptyList(), 8.5f)
-                                if (gate.isReadyForExport) {
-                                    Toast.makeText(context, "Quality Gate Passed! Ready for Render.", Toast.LENGTH_SHORT).show()
-                                    onProceedToExport()
-                                } else {
-                                    Toast.makeText(context, "Quality Gate Blocked: ${gate.blockedReasons.firstOrNull()}", Toast.LENGTH_LONG).show()
-                                }
-                            }
-                        },
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = Color(0xFF00E676),
-                            contentColor = Color.Black
-                        ),
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.weight(1f).height(44.dp).testTag("finalize_export_btn")
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        Icon(Icons.Default.CheckCircle, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Finalize & Export", fontSize = 11.sp, fontWeight = FontWeight.Black)
+                        Button(
+                            onClick = onOpenComparison,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = CharcoalSurfaceVariant,
+                                contentColor = Color.White
+                            ),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.weight(1f).height(44.dp).border(1.dp, Color(0xFF9D4EDD), RoundedCornerShape(12.dp))
+                        ) {
+                            Icon(Icons.Default.Compare, contentDescription = null, modifier = Modifier.size(16.dp), tint = Color(0xFF9D4EDD))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Compare Variants", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                        }
+
+                        Button(
+                            onClick = {
+                                coroutineScope.launch {
+                                    val gate = commandCenter.evaluateQualityGate(sampleShots, emptyList(), 8.5f)
+                                    if (gate.isReadyForExport) {
+                                        Toast.makeText(context, "Quality Gate Passed! Ready for Render.", Toast.LENGTH_SHORT).show()
+                                        onProceedToExport()
+                                    } else {
+                                        Toast.makeText(context, "Quality Gate Blocked: ${gate.blockedReasons.firstOrNull()}", Toast.LENGTH_LONG).show()
+                                    }
+                                }
+                            },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = Color(0xFF00E676),
+                                contentColor = Color.Black
+                            ),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.weight(1f).height(44.dp).testTag("finalize_export_btn")
+                        ) {
+                            Icon(Icons.Default.CheckCircle, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Finalize & Export", fontSize = 11.sp, fontWeight = FontWeight.Black)
+                        }
                     }
                 }
             }
         }
+    }
+
+    if (showSuccessDialog && savedGalleryUri != null) {
+        GallerySaveSuccessDialog(
+            contentUri = savedGalleryUri!!,
+            fileSizeBytes = savedFileSizeBytes,
+            displayName = savedDisplayName,
+            onDismiss = { showSuccessDialog = false }
+        )
+    }
+
+    if (showErrorDialog) {
+        GallerySaveErrorDialog(
+            errorMessage = exportErrorText,
+            onRetry = { triggerSaveToGallery() },
+            onDismiss = { showErrorDialog = false }
+        )
     }
 }
 

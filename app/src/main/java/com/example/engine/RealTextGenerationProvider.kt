@@ -59,8 +59,12 @@ class RealTextGenerationProvider(
         }
 
         try {
-            val probeUrl = "https://generativelanguage.googleapis.com/v1beta/models?key=$apiKey"
-            val request = Request.Builder().url(probeUrl).get().build()
+            val probeUrl = "https://generativelanguage.googleapis.com/v1beta/models"
+            val request = Request.Builder()
+                .url(probeUrl)
+                .header("x-goog-api-key", apiKey)
+                .get()
+                .build()
 
             httpClient.newCall(request).execute().use { resp ->
                 when (resp.code) {
@@ -72,10 +76,10 @@ class RealTextGenerationProvider(
                 }
             }
         } catch (e: IOException) {
-            Log.w(TAG, "Text provider network probe failure: ${e.localizedMessage}")
+            Log.w(TAG, "Text provider network probe failure: ${SecretManager.redactSensitive(e.localizedMessage, apiKey)}")
             ProviderHealthStatus.NETWORK_ERROR
         } catch (e: Exception) {
-            Log.w(TAG, "Text provider health check error: ${e.localizedMessage}")
+            Log.w(TAG, "Text provider health check error: ${SecretManager.redactSensitive(e.localizedMessage, apiKey)}")
             ProviderHealthStatus.UNAVAILABLE
         }
     }
