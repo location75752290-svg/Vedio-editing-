@@ -238,10 +238,11 @@ fun HollywoodLutToolPanel(
 
             Spacer(modifier = Modifier.height(10.dp))
 
-            // Content List
+            // Content List (flexible weight so header & apply stay pinned inside max panel height)
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .weight(1f, fill = false)
                     .heightIn(max = 260.dp)
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp)

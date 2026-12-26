@@ -67,6 +67,7 @@ import com.example.ui.screens.AiToolsScreen
 import com.example.ui.screens.AudioLabScreen
 import com.example.ui.screens.AutoReframeScreen
 import com.example.ui.screens.BasicEditScreen
+import com.example.ui.screens.CameraStudioScreen
 import com.example.ui.screens.CharacterBibleScreen
 import com.example.ui.screens.ColorLabScreen
 import com.example.ui.screens.CreatorAIHubScreen
@@ -141,7 +142,8 @@ enum class AppScreen {
     FINAL_PRODUCTION_REPORT,
     AI_PROVIDER_SETTINGS,
     GENERATION_QUEUE,
-    BASIC_EDITOR
+    BASIC_EDITOR,
+    CAMERA
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -446,6 +448,9 @@ fun AppNavigation(
                                             onOpenPhotoEditor = { uri ->
                                                 selectedPhotoUri = uri
                                                 currentScreen = AppScreen.PHOTO_EDITOR
+                                            },
+                                            onOpenCamera = {
+                                                currentScreen = AppScreen.CAMERA
                                             },
                                             onOpenDemoVideo = {
                                                 activeVcpProjectData = null
@@ -948,6 +953,25 @@ fun AppNavigation(
                         onNavigateBack = {
                             selectedBasicProjectId = null
                             currentScreen = AppScreen.MAIN
+                        }
+                    )
+                }
+
+                AppScreen.CAMERA -> {
+                    CameraStudioScreen(
+                        onNavigateBack = { currentScreen = AppScreen.MAIN },
+                        onOpenPhotoInEditor = { capturedPhotoUri ->
+                            selectedPhotoUri = capturedPhotoUri
+                            currentScreen = AppScreen.PHOTO_EDITOR
+                        },
+                        onOpenVideoInEditor = { capturedVideoUri, fileName ->
+                            activeVcpProjectData = null
+                            selectedTtvProjectId = null
+                            selectedRoomProjectId = null
+                            selectedRoomProjectTitle = null
+                            selectedVideoUri = capturedVideoUri
+                            selectedVideoFileName = fileName
+                            currentScreen = AppScreen.VIDEO_EDITOR
                         }
                     )
                 }

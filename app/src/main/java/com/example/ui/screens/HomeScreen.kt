@@ -156,6 +156,7 @@ fun HomeScreen(
     onOpenVideoPicker: () -> Unit = {},
     onOpenPhotoPicker: () -> Unit = {},
     onOpenPhotoEditor: (Uri?) -> Unit = {},
+    onOpenCamera: () -> Unit = {},
     onOpenDemoVideo: () -> Unit = {},
     onNavigateToSmartCut: () -> Unit = {},
     onNavigateToCreatorHub: () -> Unit = {},
@@ -518,7 +519,7 @@ fun HomeScreen(
                             }
                             FilterThumbnailBar(
                                 sourceBitmap = samplePortraitBmp,
-                                selectedFilterId = "film",
+                                selectedFilterId = "serp_cinematic_pro",
                                 onFilterSelected = { onOpenPhotoEditor(null) },
                                 thumbnailSize = 72.dp,
                                 contentPadding = androidx.compose.foundation.layout.PaddingValues(vertical = 4.dp)
@@ -529,7 +530,7 @@ fun HomeScreen(
                             // Primary Action Buttons
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 Button(
                                     onClick = { onOpenPhotoPicker() },
@@ -538,18 +539,47 @@ fun HomeScreen(
                                         contentColor = Color.White
                                     ),
                                     shape = RoundedCornerShape(16.dp),
+                                    contentPadding = PaddingValues(horizontal = 10.dp),
                                     modifier = Modifier
-                                        .weight(1.2f)
-                                        .height(44.dp)
+                                        .weight(1.1f)
+                                        .height(48.dp)
+                                        .testTag("home_photo_select_btn")
                                 ) {
                                     Icon(
                                         imageVector = Icons.Default.PhotoLibrary,
                                         contentDescription = null,
                                         modifier = Modifier.size(16.dp)
                                     )
-                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Spacer(modifier = Modifier.width(5.dp))
                                     Text(
-                                        text = "Select Photo",
+                                        text = "Select",
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+
+                                Button(
+                                    onClick = { onOpenCamera() },
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = CharcoalSurfaceVariant,
+                                        contentColor = RadiantPink
+                                    ),
+                                    shape = RoundedCornerShape(16.dp),
+                                    contentPadding = PaddingValues(horizontal = 10.dp),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(48.dp)
+                                        .border(1.dp, RadiantPink.copy(alpha = 0.5f), RoundedCornerShape(16.dp))
+                                        .testTag("home_photo_camera_btn")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.CameraAlt,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(5.dp))
+                                    Text(
+                                        text = "Camera",
                                         fontSize = 13.sp,
                                         fontWeight = FontWeight.Bold
                                     )
@@ -562,19 +592,21 @@ fun HomeScreen(
                                         contentColor = ElectricBlue
                                     ),
                                     shape = RoundedCornerShape(16.dp),
+                                    contentPadding = PaddingValues(horizontal = 10.dp),
                                     modifier = Modifier
-                                        .weight(0.9f)
-                                        .height(44.dp)
+                                        .weight(0.95f)
+                                        .height(48.dp)
                                         .border(1.dp, ElectricBlue.copy(alpha = 0.5f), RoundedCornerShape(16.dp))
+                                        .testTag("home_photo_demo_btn")
                                 ) {
                                     Icon(
                                         imageVector = Icons.Default.AutoAwesome,
                                         contentDescription = null,
                                         modifier = Modifier.size(16.dp)
                                     )
-                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Spacer(modifier = Modifier.width(5.dp))
                                     Text(
-                                        text = "Try Demo",
+                                        text = "Demo",
                                         fontSize = 13.sp,
                                         fontWeight = FontWeight.Bold
                                     )
@@ -1015,8 +1047,9 @@ fun HomeScreen(
                                         .clip(RoundedCornerShape(16.dp))
                                         .background(CharcoalSurfaceVariant.copy(alpha = 0.9f))
                                         .border(1.dp, RadiantPink.copy(alpha = 0.4f), RoundedCornerShape(16.dp))
-                                        .clickable { onNewProjectClick() }
-                                        .padding(vertical = 12.dp),
+                                        .clickable { onOpenCamera() }
+                                        .padding(vertical = 14.dp)
+                                        .testTag("home_video_camera_btn"),
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Row(verticalAlignment = Alignment.CenterVertically) {

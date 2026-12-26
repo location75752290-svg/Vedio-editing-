@@ -71,7 +71,31 @@ data class VideoEditorAutosaveState(
     @SerializedName("tiktokWatermarkConfigJson") val tiktokWatermarkConfigJson: String = "",
     @SerializedName("spatial3DConfigJson") val spatial3DConfigJson: String = "",
     @SerializedName("vocalStemConfigJson") val vocalStemConfigJson: String = "",
-    @SerializedName("hollywoodLutConfigJson") val hollywoodLutConfigJson: String = ""
+    @SerializedName("hollywoodLutConfigJson") val hollywoodLutConfigJson: String = "",
+    @SerializedName("filterIntensity") val filterIntensity: Float = 1.0f,
+    @SerializedName("perFilterIntensitiesJson") val perFilterIntensitiesJson: String = "",
+    @SerializedName("adjTint") val adjTint: Float = 0f,
+    @SerializedName("adjHighlights") val adjHighlights: Float = 0f,
+    @SerializedName("adjShadows") val adjShadows: Float = 0f,
+    @SerializedName("adjFade") val adjFade: Float = 0f,
+    @SerializedName("adjGrain") val adjGrain: Float = 0f,
+    @SerializedName("rotationDegrees") val rotationDegrees: Float = 0f,
+    @SerializedName("flipHorizontal") val flipHorizontal: Boolean = false,
+    @SerializedName("flipVertical") val flipVertical: Boolean = false,
+    @SerializedName("overlayFontStyle") val overlayFontStyle: String = "Sans",
+    @SerializedName("pipOverlayUri") val pipOverlayUri: String = "",
+    @SerializedName("clipSegmentsJson") val clipSegmentsJson: String = "",
+    @SerializedName("activeClipSegmentId") val activeClipSegmentId: String = "clip_0",
+    @SerializedName("freezeFrameUri") val freezeFrameUri: String = "",
+    @SerializedName("freezeFrameAtMs") val freezeFrameAtMs: Long = -1L,
+    @SerializedName("freezeFrameDurationSec") val freezeFrameDurationSec: Float = 0f,
+    @SerializedName("reverseRequested") val reverseRequested: Boolean = false,
+    @SerializedName("speedCurveJson") val speedCurveJson: String = "",
+    @SerializedName("motionTrackingJson") val motionTrackingJson: String = "",
+    @SerializedName("objectRemovalJson") val objectRemovalJson: String = "",
+    @SerializedName("smartCutJson") val smartCutJson: String = "",
+    @SerializedName("audioStudioJson") val audioStudioJson: String = "",
+    @SerializedName("colorGradingJson") val colorGradingJson: String = ""
 )
 
 data class SerializableTimelineClip(

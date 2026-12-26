@@ -35,6 +35,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.ui.layout.layout
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -146,6 +147,9 @@ import com.example.engine.PhotoAdjustments
 import com.example.engine.ProAiImageEngine
 import com.example.engine.ProBackgroundSet
 import com.example.engine.ProBgPreset
+import com.example.engine.SerpFavoritesStore
+import com.example.engine.SerpFilterStudioEngine
+import com.example.engine.SerpProGradeConfig
 import com.example.engine.VisionCutFilterEngine
 import com.example.ui.components.FilterThumbnailBar
 import com.example.ui.components.GlassCard
@@ -164,6 +168,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
+import kotlin.math.abs
+import kotlin.math.roundToInt
 
 enum class PhotoEditorTab(val label: String, val icon: ImageVector) {
     AI("AI Tools", Icons.Default.AutoAwesome),
@@ -188,10 +194,18 @@ data class PhotoEditorState(
     val bitmap: Bitmap? = null,
     val filterId: String = "normal",
     val filterIntensity: Float = 1.0f,
+    val perFilterIntensities: Map<String, Float> = emptyMap(),
     val brightness: Float = 0f,
     val contrast: Float = 0f,
     val saturation: Float = 0f,
     val temperature: Float = 0f,
+    val tint: Float = 0f,
+    val highlights: Float = 0f,
+    val shadows: Float = 0f,
+    val sharpen: Float = 0f,
+    val fade: Float = 0f,
+    val vignette: Float = 0f,
+    val grain: Float = 0f,
     val rotation: Float = 0f,
     val textOverlay: String = "",
     val textOffsetX: Float = 0f,
@@ -235,12 +249,22 @@ fun PhotoEditorScreen(
     // Filter & Adjustments State
     var selectedFilterId by remember { mutableStateOf("normal") }
     var filterIntensity by remember { mutableFloatStateOf(1.0f) }
+    var perFilterIntensities by remember { mutableStateOf<Map<String, Float>>(emptyMap()) }
+    var favoriteFilterIds by remember { mutableStateOf(SerpFavoritesStore.loadFavorites(context)) }
+    var showFavoritesOnly by remember { mutableStateOf(false) }
 
-    // Adjustments: Range -100 to +100
+    // 11 Pro Adjustments: bipolar (-100..+100) and unipolar (0..100)
     var brightness by remember { mutableFloatStateOf(0f) }
     var contrast by remember { mutableFloatStateOf(0f) }
     var saturation by remember { mutableFloatStateOf(0f) }
     var temperature by remember { mutableFloatStateOf(0f) }
+    var tint by remember { mutableFloatStateOf(0f) }
+    var highlights by remember { mutableFloatStateOf(0f) }
+    var shadows by remember { mutableFloatStateOf(0f) }
+    var sharpen by remember { mutableFloatStateOf(0f) }
+    var fade by remember { mutableFloatStateOf(0f) }
+    var vignette by remember { mutableFloatStateOf(0f) }
+    var grain by remember { mutableFloatStateOf(0f) }
 
     // Tools state
     var rotationAngle by remember { mutableFloatStateOf(0f) }
@@ -290,10 +314,18 @@ fun PhotoEditorScreen(
             bitmap = currentBitmap,
             filterId = selectedFilterId,
             filterIntensity = filterIntensity,
+            perFilterIntensities = perFilterIntensities,
             brightness = brightness,
             contrast = contrast,
             saturation = saturation,
             temperature = temperature,
+            tint = tint,
+            highlights = highlights,
+            shadows = shadows,
+            sharpen = sharpen,
+            fade = fade,
+            vignette = vignette,
+            grain = grain,
             rotation = rotationAngle,
             textOverlay = textOverlay,
             textOffsetX = textOffsetX,
@@ -324,10 +356,18 @@ fun PhotoEditorScreen(
         }
         selectedFilterId = state.filterId
         filterIntensity = state.filterIntensity
+        perFilterIntensities = state.perFilterIntensities
         brightness = state.brightness
         contrast = state.contrast
         saturation = state.saturation
         temperature = state.temperature
+        tint = state.tint
+        highlights = state.highlights
+        shadows = state.shadows
+        sharpen = state.sharpen
+        fade = state.fade
+        vignette = state.vignette
+        grain = state.grain
         rotationAngle = state.rotation
         textOverlay = state.textOverlay
         textOffsetX = state.textOffsetX
@@ -431,29 +471,48 @@ fun PhotoEditorScreen(
         }
     }
 
-    // Helper to get blended matrix with adjustments
-    fun computeCombinedMatrixArray(): FloatArray {
-        val mappedBrightness = brightness // -100 to 100
-        val mappedContrast = (1f + contrast / 100f).coerceIn(0.2f, 2.5f)
-        val mappedSaturation = (1f + saturation / 100f).coerceIn(0f, 2.5f)
-        val mappedWarmth = temperature / 2f
-
-        val adj = PhotoAdjustments(
-            brightness = mappedBrightness,
-            contrast = mappedContrast,
-            saturation = mappedSaturation,
-            warmth = mappedWarmth
+    fun currentSerpGradeConfig(): SerpProGradeConfig {
+        return SerpProGradeConfig(
+            brightness = brightness,
+            contrast = contrast,
+            saturation = saturation,
+            temperature = temperature,
+            tint = tint,
+            highlights = highlights,
+            shadows = shadows,
+            sharpen = sharpen,
+            fade = fade,
+            vignette = vignette,
+            grain = grain
         )
-        return VisionCutFilterEngine.getBlendedMatrix(selectedFilterId, filterIntensity, adj)
     }
 
-    // Process Final Output Bitmap with precise Text & Sticker transforms
+    // Helper to get blended matrix with 11-channel adjustments
+    fun computeCombinedMatrixArray(): FloatArray {
+        if (showOriginal) return SerpFilterStudioEngine.IDENTITY_MATRIX
+        return SerpFilterStudioEngine.computeBlendedColorMatrix4x5(
+            filterId = selectedFilterId,
+            intensity = filterIntensity,
+            adjustments = currentSerpGradeConfig(),
+            includeFilterTonePreset = true
+        )
+    }
+
+    // Process Final Output Bitmap with full pixel-accurate SERP grading + Text & Sticker transforms
     suspend fun renderOutputBitmap(export4K: Boolean = false): Bitmap? = withContext(Dispatchers.Default) {
         val base = loadedBitmap ?: return@withContext null
         val targetWidth = if (export4K) 3840 else base.width
-        val targetHeight = if (export4K) (3840f / base.width * base.height).toInt() else base.height
+        val targetHeight = if (export4K) (3840f / base.width.coerceAtLeast(1) * base.height).toInt().coerceAtLeast(1) else base.height
 
         val scaled = Bitmap.createScaledBitmap(base, targetWidth, targetHeight, true)
+        val gradedBase = SerpFilterStudioEngine.applySerpGradeToBitmap(
+            source = scaled,
+            filterId = selectedFilterId,
+            intensity = filterIntensity,
+            adjustments = currentSerpGradeConfig(),
+            includeFilterTonePreset = true,
+            applySharpen = true
+        )
         val result = Bitmap.createBitmap(targetWidth, targetHeight, Bitmap.Config.ARGB_8888)
         val canvas = android.graphics.Canvas(result)
 
@@ -462,14 +521,9 @@ fun PhotoEditorScreen(
         matrix.postRotate(rotationAngle, targetWidth / 2f, targetHeight / 2f)
 
         val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
+        canvas.drawBitmap(gradedBase, matrix, paint)
 
-        val matrixArray = computeCombinedMatrixArray()
-        val finalColorMatrix = android.graphics.ColorMatrix(matrixArray)
-        paint.colorFilter = android.graphics.ColorMatrixColorFilter(finalColorMatrix)
-
-        canvas.drawBitmap(scaled, matrix, paint)
-
-        // Coordinate scaling factor based on preview box size (approx 360dp ref)
+        // Coordinate scaling factor based on preview box size
         val scaleFactor = targetHeight / 500f
 
         // Draw Text / Shayari if present
@@ -527,43 +581,56 @@ fun PhotoEditorScreen(
         result
     }
 
-    // Save Action
+    // Hardened JPEG Save Action to Pictures/StoryForge with null-stream & IS_PENDING cleanup
     fun saveImage(export4K: Boolean = false) {
         scope.launch {
-            Toast.makeText(context, if (export4K) "Exporting in 4K Ultra HD..." else "Saving photo...", Toast.LENGTH_SHORT).show()
+            Toast.makeText(context, if (export4K) "Exporting in 4K Ultra HD..." else "Exporting JPEG to Gallery...", Toast.LENGTH_SHORT).show()
             val finalBmp = renderOutputBitmap(export4K)
-            if (finalBmp != null) {
-                withContext(Dispatchers.IO) {
-                    try {
-                        val filename = "VisionCut_${System.currentTimeMillis()}${if (export4K) "_4K" else ""}.jpg"
-                        val contentValues = ContentValues().apply {
-                            put(MediaStore.MediaColumns.DISPLAY_NAME, filename)
-                            put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                                put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/VisionCut")
-                                put(MediaStore.MediaColumns.IS_PENDING, 1)
-                            }
-                        }
-                        val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, contentValues)
-                        if (uri != null) {
-                            context.contentResolver.openOutputStream(uri)?.use { out ->
-                                finalBmp.compress(Bitmap.CompressFormat.JPEG, if (export4K) 100 else 95, out)
-                            }
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                                contentValues.clear()
-                                contentValues.put(MediaStore.MediaColumns.IS_PENDING, 0)
-                                context.contentResolver.update(uri, contentValues, null, null)
-                            }
-                            withContext(Dispatchers.Main) {
-                                Toast.makeText(context, "Saved successfully to Gallery!", Toast.LENGTH_LONG).show()
-                            }
-                        }
-                    } catch (e: Exception) {
-                        withContext(Dispatchers.Main) {
-                            Toast.makeText(context, "Failed to save: ${e.message}", Toast.LENGTH_SHORT).show()
-                        }
+            if (finalBmp == null) {
+                Toast.makeText(context, "Load a photo first before exporting", Toast.LENGTH_SHORT).show()
+                return@launch
+            }
+            val savedOutcome = withContext(Dispatchers.IO) {
+                val resolver = context.contentResolver
+                val filename = "StoryForge_Photo_${System.currentTimeMillis()}${if (export4K) "_4K" else ""}.jpg"
+                val contentValues = ContentValues().apply {
+                    put(MediaStore.MediaColumns.DISPLAY_NAME, filename)
+                    put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/StoryForge")
+                        put(MediaStore.MediaColumns.IS_PENDING, 1)
                     }
                 }
+                var insertedUri: Uri? = null
+                try {
+                    insertedUri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, contentValues)
+                        ?: return@withContext Result.failure<String>(IllegalStateException("MediaStore rejected photo entry"))
+                    val out = resolver.openOutputStream(insertedUri)
+                        ?: throw IllegalStateException("Cannot open photo MediaStore output stream")
+                    val compressed = out.use { stream ->
+                        finalBmp.compress(Bitmap.CompressFormat.JPEG, if (export4K) 100 else 95, stream).also {
+                            stream.flush()
+                        }
+                    }
+                    if (!compressed) {
+                        throw IllegalStateException("JPEG encoder failed to compress photo")
+                    }
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        val readyValues = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
+                        resolver.update(insertedUri, readyValues, null, null)
+                    }
+                    Result.success("Pictures/StoryForge/$filename")
+                } catch (e: Exception) {
+                    if (insertedUri != null) {
+                        runCatching { resolver.delete(insertedUri, null, null) }
+                    }
+                    Result.failure(e)
+                }
+            }
+            savedOutcome.onSuccess { path ->
+                Toast.makeText(context, "Saved to Gallery: $path", Toast.LENGTH_LONG).show()
+            }.onFailure { err ->
+                Toast.makeText(context, "Export failed: ${err.message}", Toast.LENGTH_LONG).show()
             }
         }
     }
@@ -578,7 +645,7 @@ fun PhotoEditorScreen(
                     try {
                         val cachePath = File(context.cacheDir, "shared_images")
                         cachePath.mkdirs()
-                        val file = File(cachePath, "VisionCut_Share_${System.currentTimeMillis()}.jpg")
+                        val file = File(cachePath, "StoryForge_Share_${System.currentTimeMillis()}.jpg")
                         FileOutputStream(file).use { out ->
                             finalBmp.compress(Bitmap.CompressFormat.JPEG, 95, out)
                         }
@@ -611,7 +678,10 @@ fun PhotoEditorScreen(
     }
 
     // Compose ColorMatrix for Canvas Live Preview
-    val activeColorMatrix = remember(selectedFilterId, filterIntensity, brightness, contrast, saturation, temperature) {
+    val activeColorMatrix = remember(
+        showOriginal, selectedFilterId, filterIntensity,
+        brightness, contrast, saturation, temperature, tint, fade
+    ) {
         ColorMatrix(computeCombinedMatrixArray())
     }
 
@@ -684,7 +754,9 @@ fun PhotoEditorScreen(
                 Button(
                     onClick = {
                         scope.launch {
-                            if (selectedFilterId != "normal" || brightness != 0f || contrast != 0f || saturation != 0f || temperature != 0f) {
+                            val hasPendingAdjustments = !selectedFilterId.equals("normal", ignoreCase = true) ||
+                                currentSerpGradeConfig().hasAnyAdjustment()
+                            if (hasPendingAdjustments) {
                                 val baked = renderOutputBitmap(export4K = false)
                                 if (baked != null) {
                                     loadedBitmap = baked
@@ -694,6 +766,13 @@ fun PhotoEditorScreen(
                                     contrast = 0f
                                     saturation = 0f
                                     temperature = 0f
+                                    tint = 0f
+                                    highlights = 0f
+                                    shadows = 0f
+                                    sharpen = 0f
+                                    fade = 0f
+                                    vignette = 0f
+                                    grain = 0f
                                     pushState(baked)
                                 }
                             } else {
@@ -828,12 +907,13 @@ fun PhotoEditorScreen(
             }
         }
 
-        // TAB CONTENT PANEL (Shows dynamic content based on selected tab)
+        // TAB CONTENT PANEL (Shows dynamic content based on selected tab without crushing canvas)
         Box(
             modifier = Modifier
                 .fillMaxWidth()
+                .heightIn(max = 265.dp)
                 .background(CharcoalSurfaceVariant)
-                .padding(horizontal = 16.dp, vertical = 12.dp)
+                .padding(horizontal = 16.dp, vertical = 10.dp)
                 .testTag("tab_content_panel")
         ) {
             when (selectedTab) {
@@ -2330,17 +2410,90 @@ fun PhotoEditorScreen(
                 }
 
                 PhotoEditorTab.FILTER -> {
-                    Column(modifier = Modifier.fillMaxWidth()) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
                         FilterThumbnailBar(
                             sourceBitmap = loadedBitmap,
                             selectedFilterId = selectedFilterId,
                             onFilterSelected = { filter ->
+                                val nextMap = perFilterIntensities.toMutableMap()
+                                if (!selectedFilterId.equals("normal", ignoreCase = true)) {
+                                    nextMap[selectedFilterId] = filterIntensity
+                                }
                                 selectedFilterId = filter.id
+                                filterIntensity = if (filter.id == "normal") 1.0f else (nextMap[filter.id] ?: 1.0f)
+                                perFilterIntensities = nextMap
+                                showOriginal = false
                                 pushState()
                             },
-                            thumbnailSize = 80.dp,
-                            activeBorderColor = ElectricBlue
+                            thumbnailSize = 74.dp,
+                            activeBorderColor = ElectricBlue,
+                            favoriteFilterIds = favoriteFilterIds,
+                            onToggleFavorite = { favId ->
+                                favoriteFilterIds = SerpFavoritesStore.toggleFavorite(context, favId)
+                            },
+                            showFavoritesOnly = showFavoritesOnly,
+                            onShowFavoritesOnlyChange = { showFavoritesOnly = it },
+                            includeOriginalChip = true
                         )
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = "Intensity ${(filterIntensity * 100f).roundToInt()}%",
+                                color = TextPrimary,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.width(88.dp)
+                            )
+                            Slider(
+                                value = filterIntensity,
+                                onValueChange = { value ->
+                                    filterIntensity = value
+                                    if (!selectedFilterId.equals("normal", ignoreCase = true)) {
+                                        perFilterIntensities = perFilterIntensities + (selectedFilterId to value)
+                                    }
+                                },
+                                onValueChangeFinished = { pushState() },
+                                valueRange = 0f..1f,
+                                colors = SliderDefaults.colors(
+                                    thumbColor = ElectricBlue,
+                                    activeTrackColor = ElectricBlue
+                                ),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("photo_filter_intensity_slider")
+                            )
+                            TextButton(
+                                onClick = { showOriginal = !showOriginal },
+                                modifier = Modifier.testTag("photo_compare_original_btn")
+                            ) {
+                                Text(
+                                    text = if (showOriginal) "Original" else "Compare",
+                                    color = if (showOriginal) RadiantPink else ElectricBlue,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                            TextButton(
+                                onClick = {
+                                    selectedFilterId = "normal"
+                                    filterIntensity = 1.0f
+                                    showOriginal = false
+                                    pushState()
+                                },
+                                modifier = Modifier.testTag("photo_reset_filter_btn")
+                            ) {
+                                Text("Reset", color = RadiantPink, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                            }
+                        }
                     }
                 }
 
@@ -2349,41 +2502,53 @@ fun PhotoEditorScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .verticalScroll(rememberScrollState()),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        AdjustmentSliderRow("Brightness", brightness, -100f..100f) {
-                            brightness = it
-                            pushState()
-                        }
-                        AdjustmentSliderRow("Contrast", contrast, -100f..100f) {
-                            contrast = it
-                            pushState()
-                        }
-                        AdjustmentSliderRow("Saturation", saturation, -100f..100f) {
-                            saturation = it
-                            pushState()
-                        }
-                        AdjustmentSliderRow("Temperature", temperature, -100f..100f) {
-                            temperature = it
-                            pushState()
-                        }
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.End
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            TextButton(
-                                onClick = {
-                                    brightness = 0f
-                                    contrast = 0f
-                                    saturation = 0f
-                                    temperature = 0f
-                                    pushState()
-                                    Toast.makeText(context, "Adjustments Reset", Toast.LENGTH_SHORT).show()
+                            Text(
+                                text = "11 Pro Grade Controls",
+                                color = ElectricBlue,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                TextButton(onClick = { showOriginal = !showOriginal }) {
+                                    Text(
+                                        text = if (showOriginal) "Showing Original" else "Compare",
+                                        color = if (showOriginal) RadiantPink else TextSecondary,
+                                        fontSize = 11.sp
+                                    )
                                 }
-                            ) {
-                                Text("Reset All", color = RadiantPink, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                TextButton(
+                                    onClick = {
+                                        brightness = 0f; contrast = 0f; saturation = 0f
+                                        temperature = 0f; tint = 0f; highlights = 0f
+                                        shadows = 0f; sharpen = 0f; fade = 0f
+                                        vignette = 0f; grain = 0f
+                                        pushState()
+                                        Toast.makeText(context, "All 11 Adjustments Reset", Toast.LENGTH_SHORT).show()
+                                    },
+                                    modifier = Modifier.testTag("photo_reset_all_adjustments_btn")
+                                ) {
+                                    Text("Reset All", color = RadiantPink, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                }
                             }
                         }
+                        AdjustmentSliderRow("Brightness", brightness, -100f..100f) { brightness = it }
+                        AdjustmentSliderRow("Contrast", contrast, -100f..100f) { contrast = it }
+                        AdjustmentSliderRow("Saturation", saturation, -100f..100f) { saturation = it }
+                        AdjustmentSliderRow("Temperature", temperature, -100f..100f) { temperature = it }
+                        AdjustmentSliderRow("Tint", tint, -100f..100f) { tint = it }
+                        AdjustmentSliderRow("Highlights", highlights, -100f..100f) { highlights = it }
+                        AdjustmentSliderRow("Shadows", shadows, -100f..100f) { shadows = it }
+                        AdjustmentSliderRow("Sharpen", sharpen, 0f..100f) { sharpen = it }
+                        AdjustmentSliderRow("Fade", fade, 0f..100f) { fade = it }
+                        AdjustmentSliderRow("Vignette", vignette, 0f..100f) { vignette = it }
+                        AdjustmentSliderRow("Grain", grain, 0f..100f) { grain = it }
                     }
                 }
 

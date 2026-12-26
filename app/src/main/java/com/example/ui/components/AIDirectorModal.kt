@@ -6,9 +6,12 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
@@ -110,7 +113,9 @@ fun AIDirectorModal(
         Surface(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(16.dp),
+                .safeDrawingPadding()
+                .padding(12.dp)
+                .testTag("ai_director_modal_surface"),
             color = ObsidianBackground.copy(alpha = 0.96f),
             shape = RoundedCornerShape(28.dp),
             border = androidx.compose.foundation.BorderStroke(1.5.dp, Brush.horizontalGradient(listOf(radiantPink, cyanAccent, goldAccent)))
@@ -119,9 +124,9 @@ fun AIDirectorModal(
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(20.dp),
+                        .padding(16.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.SpaceBetween
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     // Header Bar
                     Row(
@@ -168,6 +173,7 @@ fun AIDirectorModal(
                                 .size(36.dp)
                                 .clip(CircleShape)
                                 .background(CharcoalSurface)
+                                .testTag("ai_director_close_btn")
                         ) {
                             Icon(
                                 imageVector = Icons.Default.Close,
@@ -183,16 +189,17 @@ fun AIDirectorModal(
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .weight(1f),
+                                .weight(1f)
+                                .verticalScroll(rememberScrollState()),
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.Center
                         ) {
                             GyroReticleScanner(
                                 progress = analysisProgress,
-                                modifier = Modifier.size(220.dp)
+                                modifier = Modifier.size(180.dp)
                             )
 
-                            Spacer(modifier = Modifier.height(28.dp))
+                            Spacer(modifier = Modifier.height(20.dp))
 
                             Text(
                                 text = "Analyzing Mood...",
@@ -211,7 +218,7 @@ fun AIDirectorModal(
                                 textAlign = TextAlign.Center
                             )
 
-                            Spacer(modifier = Modifier.height(20.dp))
+                            Spacer(modifier = Modifier.height(16.dp))
 
                             // Custom Neon Linear Progress Bar
                             Column(
@@ -237,14 +244,15 @@ fun AIDirectorModal(
                             }
                         }
                     } else {
-                        // Before / After 3-Sec Auto-Play Preview View
+                        // Before / After 3-Sec Auto-Play Preview View (scrollable body so footer buttons never clip)
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .weight(1f),
+                                .weight(1f)
+                                .verticalScroll(rememberScrollState()),
                             horizontalAlignment = Alignment.CenterHorizontally
                         ) {
-                            Spacer(modifier = Modifier.height(8.dp))
+                            Spacer(modifier = Modifier.height(4.dp))
 
                             // Mood Detected Pill Banner
                             Surface(
@@ -272,6 +280,7 @@ fun AIDirectorModal(
                             // View Mode Toggle (Split / Before / After)
                             Row(
                                 modifier = Modifier
+                                    .horizontalScroll(rememberScrollState())
                                     .clip(RoundedCornerShape(16.dp))
                                     .background(CharcoalSurface)
                                     .padding(4.dp),
@@ -284,14 +293,16 @@ fun AIDirectorModal(
                                             .clip(RoundedCornerShape(12.dp))
                                             .background(if (isSel) radiantPink else Color.Transparent)
                                             .clickable { previewTab = tab }
-                                            .padding(horizontal = 16.dp, vertical = 6.dp),
+                                            .padding(horizontal = 12.dp, vertical = 6.dp),
                                         contentAlignment = Alignment.Center
                                     ) {
                                         Text(
                                             text = if (tab == "Split") "Split Screen" else if (tab == "Before") "Original (Before)" else "AI Director (After ✨)",
                                             color = if (isSel) Color.White else TextSecondary,
                                             fontSize = 11.sp,
-                                            fontWeight = if (isSel) FontWeight.Bold else FontWeight.Normal
+                                            fontWeight = if (isSel) FontWeight.Bold else FontWeight.Normal,
+                                            maxLines = 1,
+                                            softWrap = false
                                         )
                                     }
                                 }
@@ -299,11 +310,12 @@ fun AIDirectorModal(
 
                             Spacer(modifier = Modifier.height(12.dp))
 
-                            // 3-Sec Before / After Canvas Frame
+                            // 3-Sec Before / After Canvas Frame (keeps healthy height inside scrollable body)
                             Box(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .weight(1f)
+                                    .heightIn(min = 190.dp, max = 280.dp)
+                                    .aspectRatio(16f / 10f, matchHeightConstraintsFirst = false)
                                     .clip(RoundedCornerShape(20.dp))
                                     .background(Color.Black)
                                     .border(1.dp, GlassBorder, RoundedCornerShape(20.dp)),
@@ -416,9 +428,7 @@ fun AIDirectorModal(
                             }
                         }
 
-                        Spacer(modifier = Modifier.height(16.dp))
-
-                        // Action Buttons: [Apply All] or [Customize]
+                        // Action Buttons: [Apply All] or [Customize] (Pinned at bottom)
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(12.dp)

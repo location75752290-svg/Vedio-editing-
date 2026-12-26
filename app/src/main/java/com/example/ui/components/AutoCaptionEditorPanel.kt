@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -240,7 +241,9 @@ fun AutoCaptionEditorPanel(
 
             // Sub Navigation Tabs: Captions List, Typography & Font, Animation, Export
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 val subTabs = listOf(
@@ -254,7 +257,6 @@ fun AutoCaptionEditorPanel(
                     val isSelected = activeSubTab == tabKey
                     Box(
                         modifier = Modifier
-                            .weight(1f)
                             .clip(RoundedCornerShape(10.dp))
                             .background(if (isSelected) cyanAccent.copy(alpha = 0.22f) else CharcoalSurface)
                             .border(
@@ -263,7 +265,7 @@ fun AutoCaptionEditorPanel(
                                 shape = RoundedCornerShape(10.dp)
                             )
                             .clickable { activeSubTab = tabKey }
-                            .padding(vertical = 6.dp),
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
                         contentAlignment = Alignment.Center
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -278,7 +280,9 @@ fun AutoCaptionEditorPanel(
                                 text = tabLabel,
                                 color = if (isSelected) cyanAccent else TextSecondary,
                                 fontSize = 10.sp,
-                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
+                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                maxLines = 1,
+                                softWrap = false
                             )
                         }
                     }
@@ -289,15 +293,20 @@ fun AutoCaptionEditorPanel(
 
             // TAB 1: CAPTIONS LIST & GENERATOR
             if (activeSubTab == "captions") {
-                Column(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.fillMaxWidth().weight(1f, fill = false)) {
                     // Language Selection & Generate Button Row
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        // Language Selector Chips
-                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        // Language Selector Chips (scrollable on narrow screens)
+                        Row(
+                            modifier = Modifier
+                                .weight(1f)
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
                             languages.forEach { lang ->
                                 val isSel = selectedLanguage == lang
                                 Box(
@@ -393,20 +402,24 @@ fun AutoCaptionEditorPanel(
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(110.dp)
+                                .weight(1f, fill = false)
+                                .heightIn(min = 72.dp, max = 120.dp)
                                 .clip(RoundedCornerShape(12.dp))
                                 .background(CharcoalSurface)
                                 .border(1.dp, GlassBorder, RoundedCornerShape(12.dp)),
                             contentAlignment = Alignment.Center
                         ) {
-                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
+                            ) {
                                 Icon(
                                     imageVector = Icons.Default.Subtitles,
                                     contentDescription = null,
                                     tint = TextMuted,
-                                    modifier = Modifier.size(28.dp)
+                                    modifier = Modifier.size(24.dp)
                                 )
-                                Spacer(modifier = Modifier.height(6.dp))
+                                Spacer(modifier = Modifier.height(4.dp))
                                 Text(
                                     text = "No captions yet",
                                     color = TextSecondary,
@@ -424,7 +437,8 @@ fun AutoCaptionEditorPanel(
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(160.dp)
+                                .weight(1f, fill = false)
+                                .heightIn(max = 220.dp)
                                 .verticalScroll(rememberScrollState())
                         ) {
                             captions.forEachIndexed { index, caption ->
@@ -595,7 +609,8 @@ fun AutoCaptionEditorPanel(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(170.dp)
+                        .weight(1f, fill = false)
+                        .heightIn(max = 220.dp)
                         .verticalScroll(rememberScrollState())
                 ) {
                     // Font Selection (Bold, Montserrat, Poppins)
@@ -763,7 +778,8 @@ fun AutoCaptionEditorPanel(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(170.dp)
+                        .weight(1f, fill = false)
+                        .heightIn(max = 220.dp)
                         .verticalScroll(rememberScrollState())
                 ) {
                     val animations = listOf(
@@ -874,7 +890,8 @@ fun AutoCaptionEditorPanel(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(170.dp)
+                        .weight(1f, fill = false)
+                        .heightIn(max = 220.dp)
                         .verticalScroll(rememberScrollState())
                 ) {
                     Box(

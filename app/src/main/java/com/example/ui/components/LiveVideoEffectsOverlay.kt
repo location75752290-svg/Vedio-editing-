@@ -85,6 +85,14 @@ fun LiveVideoEffectsOverlay(
     tiktokWatermarkConfig: com.example.engine.TikTokWatermarkConfig = com.example.engine.TikTokWatermarkConfig(),
     spatial3DConfig: com.example.engine.Spatial3DConfig = com.example.engine.Spatial3DConfig(),
     hollywoodLutConfig: com.example.engine.HollywoodLutConfig = com.example.engine.HollywoodLutConfig(),
+    filterIntensity: Float = 1.0f,
+    adjTint: Float = 0f,
+    adjHighlights: Float = 0f,
+    adjShadows: Float = 0f,
+    adjFade: Float = 0f,
+    adjVignette: Float = 0f,
+    adjGrain: Float = 0f,
+    compareOriginal: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -125,30 +133,53 @@ fun LiveVideoEffectsOverlay(
         label = "flicker_anim"
     )
 
-    // Calculate blended ColorMatrix from filter and adjustment sliders
-    val colorMatrixArray = remember(selectedFilter, adjBrightness, adjContrast, adjSaturation, adjWarmth) {
-        val mappedBrightness = adjBrightness * 2.0f
-        val mappedContrast = (1f + adjContrast / 50f).coerceIn(0.2f, 2.5f)
-        val mappedSaturation = (1f + adjSaturation / 50f).coerceIn(0f, 2.5f)
-        val mappedWarmth = adjWarmth * 1.5f
-
-        val adj = PhotoAdjustments(
-            brightness = mappedBrightness,
-            contrast = mappedContrast,
-            saturation = mappedSaturation,
-            warmth = mappedWarmth
+    val effectiveGrade = remember(
+        adjBrightness, adjContrast, adjSaturation, adjWarmth,
+        adjTint, adjHighlights, adjShadows, adjFade, adjVignette, adjGrain
+    ) {
+        com.example.engine.SerpProGradeConfig(
+            brightness = (adjBrightness * 1.3f).coerceIn(-100f, 100f),
+            contrast = (adjContrast * 1.4f).coerceIn(-100f, 100f),
+            saturation = (adjSaturation * 1.4f).coerceIn(-100f, 100f),
+            temperature = (adjWarmth * 1.4f).coerceIn(-100f, 100f),
+            tint = adjTint.coerceIn(-100f, 100f),
+            highlights = adjHighlights.coerceIn(-100f, 100f),
+            shadows = adjShadows.coerceIn(-100f, 100f),
+            sharpen = 0f,
+            fade = adjFade.coerceIn(0f, 100f),
+            vignette = adjVignette.coerceIn(0f, 100f),
+            grain = adjGrain.coerceIn(0f, 100f)
         )
-        VisionCutFilterEngine.getBlendedMatrix(selectedFilter, 1.0f, adj)
+    }
+
+    val activeFilterSpec = remember(selectedFilter) {
+        com.example.engine.SerpFilterStudioEngine.findSerpFilter(selectedFilter)
+    }
+
+    // Calculate blended ColorMatrix from SERP filter + intensity + 11-channel adjustments
+    val colorMatrixArray = remember(selectedFilter, filterIntensity, effectiveGrade, compareOriginal) {
+        if (compareOriginal) {
+            com.example.engine.SerpFilterStudioEngine.IDENTITY_MATRIX
+        } else {
+            com.example.engine.SerpFilterStudioEngine.computeBlendedColorMatrix4x5(
+                filterId = selectedFilter,
+                intensity = filterIntensity,
+                adjustments = effectiveGrade,
+                includeFilterTonePreset = true
+            )
+        }
     }
 
     val composeColorMatrix = remember(colorMatrixArray) {
         ColorMatrix(colorMatrixArray)
     }
 
-    // Check if adjustments or filter are actively modified
-    val hasColorModifications = remember(selectedFilter, adjBrightness, adjContrast, adjSaturation, adjWarmth) {
-        (selectedFilter != "Normal" && selectedFilter != "normal") ||
-                adjBrightness != 0f || adjContrast != 0f || adjSaturation != 0f || adjWarmth != 0f
+    // Check if adjustments or filter are actively modified (disabled when Compare Original is active)
+    val hasColorModifications = remember(selectedFilter, filterIntensity, effectiveGrade, compareOriginal) {
+        !compareOriginal && (
+            ((activeFilterSpec.id != "normal") && filterIntensity > 0.01f) ||
+                effectiveGrade.hasAnyAdjustment()
+            )
     }
 
     Box(
@@ -157,44 +188,137 @@ fun LiveVideoEffectsOverlay(
             .clipToBounds()
     ) {
         // ---------------------------------------------------------------------
-        // 1. LIVE COLOR MATRIX & ADJUSTMENT BLENDING LAYER
+        // 1. LIVE SERP HD PRO COLOR MATRIX & 11-CHANNEL ADJUSTMENT LAYER
         // ---------------------------------------------------------------------
         if (hasColorModifications) {
-            // High-performance real-time color overlay matching the color matrix math
+            val combinedPresetGrade = remember(activeFilterSpec, filterIntensity, effectiveGrade) {
+                if (activeFilterSpec.id != "normal") {
+                    effectiveGrade.combineWith(activeFilterSpec.defaultGrade, filterIntensity)
+                } else {
+                    effectiveGrade
+                }
+            }
+            val rChannelGain = colorMatrixArray[0] + colorMatrixArray[1] + colorMatrixArray[2]
+            val gChannelGain = colorMatrixArray[5] + colorMatrixArray[6] + colorMatrixArray[7]
+            val bChannelGain = colorMatrixArray[10] + colorMatrixArray[11] + colorMatrixArray[12]
+            val isMonochromeGrade = activeFilterSpec.id == "serp_bw_pro" && filterIntensity > 0.5f
+
             Canvas(modifier = Modifier.fillMaxSize()) {
-                // Apply brightness / warmth tint overlay
-                if (adjBrightness > 0f) {
+                if (isMonochromeGrade) {
+                    val monoAlpha = (filterIntensity * 0.88f).coerceIn(0f, 0.92f)
                     drawRect(
-                        color = Color.White.copy(alpha = (adjBrightness / 80f).coerceIn(0f, 0.45f)),
+                        color = Color(0xFF808080).copy(alpha = monoAlpha),
+                        blendMode = BlendMode.Saturation
+                    )
+                }
+
+                // Derived SERP ColorMatrix tint wash so ExoPlayer live preview reflects every LUT hue shift
+                val rShift = ((rChannelGain - 1f) + colorMatrixArray[4] / 255f).coerceIn(-0.45f, 0.45f)
+                val gShift = ((gChannelGain - 1f) + colorMatrixArray[9] / 255f).coerceIn(-0.45f, 0.45f)
+                val bShift = ((bChannelGain - 1f) + colorMatrixArray[14] / 255f).coerceIn(-0.45f, 0.45f)
+                val tintMagnitude = (kotlin.math.abs(rShift) + kotlin.math.abs(gShift) + kotlin.math.abs(bShift)) / 3f
+                if (tintMagnitude > 0.02f && !isMonochromeGrade) {
+                    val washR = (0.5f + rShift).coerceIn(0f, 1f)
+                    val washG = (0.5f + gShift).coerceIn(0f, 1f)
+                    val washB = (0.5f + bShift).coerceIn(0f, 1f)
+                    drawRect(
+                        color = Color(washR, washG, washB, alpha = (tintMagnitude * 0.55f).coerceIn(0f, 0.28f)),
+                        blendMode = BlendMode.Softlight
+                    )
+                }
+
+                // Brightness / Highlights / Shadows
+                val lumBoost = (adjBrightness / 80f) + (combinedPresetGrade.highlights / 220f)
+                if (lumBoost > 0.01f) {
+                    drawRect(
+                        color = Color.White.copy(alpha = lumBoost.coerceIn(0f, 0.42f)),
                         blendMode = BlendMode.Screen
                     )
-                } else if (adjBrightness < 0f) {
+                } else if (lumBoost < -0.01f) {
                     drawRect(
-                        color = Color.Black.copy(alpha = ((-adjBrightness) / 80f).coerceIn(0f, 0.6f)),
+                        color = Color.Black.copy(alpha = (-lumBoost).coerceIn(0f, 0.55f)),
                         blendMode = BlendMode.Multiply
                     )
                 }
 
-                if (adjWarmth > 0f) {
+                if (combinedPresetGrade.shadows > 2f) {
                     drawRect(
-                        color = Color(0xFFFF9800).copy(alpha = (adjWarmth / 70f).coerceIn(0f, 0.35f)),
-                        blendMode = BlendMode.Color
+                        color = Color(0xFF282828).copy(alpha = (combinedPresetGrade.shadows / 260f).coerceIn(0f, 0.28f)),
+                        blendMode = BlendMode.Screen
                     )
-                } else if (adjWarmth < 0f) {
+                } else if (combinedPresetGrade.shadows < -2f) {
                     drawRect(
-                        color = Color(0xFF00B0FF).copy(alpha = ((-adjWarmth) / 70f).coerceIn(0f, 0.35f)),
-                        blendMode = BlendMode.Color
+                        color = Color.Black.copy(alpha = (-combinedPresetGrade.shadows / 240f).coerceIn(0f, 0.35f)),
+                        blendMode = BlendMode.Multiply
                     )
                 }
 
-                if (adjContrast != 0f) {
-                    val contrastAlpha = (kotlin.math.abs(adjContrast) / 100f).coerceIn(0f, 0.3f)
+                // Temperature (Warm <-> Cool) + Tint (Green <-> Magenta)
+                val effTemp = combinedPresetGrade.temperature
+                if (effTemp > 1f) {
+                    drawRect(
+                        color = Color(0xFFFF9800).copy(alpha = (effTemp / 240f).coerceIn(0f, 0.26f)),
+                        blendMode = BlendMode.Color
+                    )
+                } else if (effTemp < -1f) {
+                    drawRect(
+                        color = Color(0xFF00B0FF).copy(alpha = (-effTemp / 240f).coerceIn(0f, 0.26f)),
+                        blendMode = BlendMode.Color
+                    )
+                }
+                if (kotlin.math.abs(combinedPresetGrade.tint) > 1f) {
+                    val tintColor = if (combinedPresetGrade.tint > 0f) Color(0xFFE040FB) else Color(0xFF00E676)
+                    drawRect(
+                        color = tintColor.copy(alpha = (kotlin.math.abs(combinedPresetGrade.tint) / 300f).coerceIn(0f, 0.22f)),
+                        blendMode = BlendMode.Softlight
+                    )
+                }
+
+                // Matte Fade lift
+                if (combinedPresetGrade.fade > 1f) {
+                    drawRect(
+                        color = Color(0xFF3A3E48).copy(alpha = (combinedPresetGrade.fade / 280f).coerceIn(0f, 0.30f)),
+                        blendMode = BlendMode.Screen
+                    )
+                }
+
+                // Contrast punch
+                if (kotlin.math.abs(combinedPresetGrade.contrast) > 1f) {
+                    val contrastAlpha = (kotlin.math.abs(combinedPresetGrade.contrast) / 220f).coerceIn(0f, 0.28f)
                     val gradient = Brush.radialGradient(
                         colors = listOf(Color.Transparent, Color.Black.copy(alpha = contrastAlpha)),
                         center = center,
-                        radius = size.maxDimension / 1.5f
+                        radius = size.maxDimension / 1.4f
                     )
                     drawRect(brush = gradient, blendMode = BlendMode.Overlay)
+                }
+
+                // Vignette radial darkening
+                if (combinedPresetGrade.vignette > 1f) {
+                    val vAlpha = (combinedPresetGrade.vignette / 130f).coerceIn(0f, 0.68f)
+                    drawRect(
+                        brush = Brush.radialGradient(
+                            colors = listOf(Color.Transparent, Color.Black.copy(alpha = vAlpha)),
+                            center = center,
+                            radius = size.maxDimension * 0.72f
+                        )
+                    )
+                }
+
+                // Film Grain texture
+                if (combinedPresetGrade.grain > 2f) {
+                    val grainCount = (combinedPresetGrade.grain * 2.2f).toInt().coerceIn(20, 220)
+                    val grainAlpha = (combinedPresetGrade.grain / 320f).coerceIn(0.03f, 0.22f)
+                    val rng = Random((flickerAnim * 997f).toInt() + 17)
+                    for (g in 0 until grainCount) {
+                        val gx = rng.nextFloat() * size.width
+                        val gy = rng.nextFloat() * size.height
+                        drawCircle(
+                            color = if (g % 2 == 0) Color.White.copy(alpha = grainAlpha) else Color.Black.copy(alpha = grainAlpha),
+                            radius = 1.4f,
+                            center = Offset(gx, gy)
+                        )
+                    }
                 }
             }
         }

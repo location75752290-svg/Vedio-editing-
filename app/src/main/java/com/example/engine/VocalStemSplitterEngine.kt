@@ -179,10 +179,11 @@ fun VocalStemSplitterPanel(
 
             Spacer(modifier = Modifier.height(10.dp))
 
-            // Stem Sliders
+            // Stem Sliders (flexible weight so header & apply stay pinned inside max panel height)
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .weight(1f, fill = false)
                     .heightIn(max = 240.dp)
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp)

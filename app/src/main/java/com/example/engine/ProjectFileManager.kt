@@ -459,16 +459,38 @@ object ProjectFileManager {
     @Suppress("UNNECESSARY_ELVIS", "USELESS_ELVIS")
     private fun sanitizeDeserializedProject(raw: VisionCutProjectData): VisionCutProjectData {
         val safeCrop = (raw.crop ?: ProjectCropConfig()).let { c ->
-            c.copy(ratio = c.ratio ?: "Original")
+            c.copy(
+                ratio = c.ratio ?: "Original",
+                rotationDegrees = if (c.rotationDegrees.isFinite()) c.rotationDegrees else 0f
+            )
         }
         val safeFilters = (raw.filters ?: ProjectFilterConfig()).let { f ->
-            f.copy(filterName = f.filterName ?: "None")
+            f.copy(
+                filterName = f.filterName ?: "None",
+                intensity = if (f.intensity.isFinite()) f.intensity.coerceIn(0f, 1f) else 1.0f,
+                perFilterIntensities = f.perFilterIntensities ?: emptyMap()
+            )
         }
         val safeBgRemover = (raw.bgRemover ?: ProjectBgRemoverConfig()).let { b ->
             b.copy(
                 mode = b.mode ?: "green_screen",
                 colorHex = b.colorHex ?: "#00FF00",
                 replaceBgUri = b.replaceBgUri ?: ""
+            )
+        }
+        val safeCuts = (raw.cuts ?: emptyList()).filterNotNull().map { cut ->
+            cut.copy(
+                label = cut.label ?: "",
+                filterName = cut.filterName ?: "Normal",
+                filterIntensity = if (cut.filterIntensity.isFinite()) cut.filterIntensity.coerceIn(0f, 1f) else 1.0f,
+                speed = if (cut.speed.isFinite() && cut.speed > 0f) cut.speed else 1.0f,
+                perFilterIntensities = cut.perFilterIntensities ?: emptyMap()
+            )
+        }
+        val safeText = (raw.text ?: emptyList()).filterNotNull().map { t ->
+            t.copy(
+                fontName = t.fontName ?: "Medium",
+                fontStyle = t.fontStyle ?: "Sans"
             )
         }
         val safeSpeed = if (raw.speed.isFinite() && raw.speed > 0f) raw.speed else 1.0f
@@ -485,17 +507,20 @@ object ProjectFileManager {
             projectDuration = if (raw.projectDuration.isFinite()) raw.projectDuration.coerceAtLeast(0f) else 0f,
             playheadPositionMs = raw.playheadPositionMs.coerceAtLeast(0L),
             musicUri = raw.musicUri ?: "",
-            cuts = (raw.cuts ?: emptyList()).filterNotNull(),
+            cuts = safeCuts,
             crop = safeCrop,
             speed = safeSpeed,
             filters = safeFilters,
-            text = (raw.text ?: emptyList()).filterNotNull(),
+            text = safeText,
             keyframes = (raw.keyframes ?: emptyList()).filterNotNull(),
             captions = (raw.captions ?: emptyList()).filterNotNull(),
             music = (raw.music ?: emptyList()).filterNotNull(),
             bgRemover = safeBgRemover,
             thumbnailPath = raw.thumbnailPath ?: "",
-            filePath = raw.filePath ?: ""
+            filePath = raw.filePath ?: "",
+            pipOverlayUri = raw.pipOverlayUri ?: "",
+            freezeFrameUri = raw.freezeFrameUri ?: "",
+            freezeFrameDurationSec = if (raw.freezeFrameDurationSec.isFinite()) raw.freezeFrameDurationSec.coerceAtLeast(0f) else 0f
         )
     }
 

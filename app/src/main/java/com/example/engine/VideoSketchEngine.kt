@@ -27,6 +27,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.AutoAwesome
@@ -636,7 +637,13 @@ fun VideoSketchToolPanel(
 
             Spacer(modifier = Modifier.height(10.dp))
 
-            // Brush Styles Row: Neon Glow, Pen, Highlighter, Arrow
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f, fill = false)
+                    .verticalScroll(rememberScrollState())
+            ) {
+                // Brush Styles Row: Neon Glow, Pen, Highlighter, Arrow
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -782,6 +789,7 @@ fun VideoSketchToolPanel(
                         }
                     }
                 }
+            }
             }
 
             Spacer(modifier = Modifier.height(10.dp))

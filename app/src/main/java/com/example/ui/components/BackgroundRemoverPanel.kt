@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.BlurLinear
@@ -184,8 +185,17 @@ fun BackgroundRemoverPanel(
                 }
             }
 
-            AnimatedVisibility(visible = config.enabled) {
+            AnimatedVisibility(
+                visible = config.enabled,
+                modifier = Modifier.weight(1f, fill = false)
+            ) {
                 Column(modifier = Modifier.fillMaxWidth().padding(top = 12.dp)) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f, fill = false)
+                            .verticalScroll(rememberScrollState())
+                    ) {
 
                     // Processing Status Bar
                     Row(
@@ -390,8 +400,9 @@ fun BackgroundRemoverPanel(
                     }
 
                     Spacer(modifier = Modifier.height(8.dp))
+                    }
 
-                    // Split Preview Toggle & Apply Button
+                    // Split Preview Toggle & Apply Button (Pinned inside panel footer)
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
