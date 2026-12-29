@@ -32,7 +32,9 @@ data class AudioClipItem(
     @SerializedName("volumePercent") val volumePercent: Float = 100f, // 0..200%
     @SerializedName("panBalance") val panBalance: Float = 0f, // -1.0 (left) to +1.0 (right)
     @SerializedName("isMuted") val isMuted: Boolean = false,
-    @SerializedName("keyframes") val keyframes: List<AudioVolumeKeyframe> = emptyList()
+    @SerializedName("keyframes") val keyframes: List<AudioVolumeKeyframe> = emptyList(),
+    @SerializedName("fadeInSec") val fadeInSec: Float = 0f,
+    @SerializedName("fadeOutSec") val fadeOutSec: Float = 0f
 ) {
     val durationMs: Long get() = (sourceEndMs - sourceStartMs).coerceAtLeast(0L)
 }

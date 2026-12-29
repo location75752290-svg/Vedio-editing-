@@ -416,7 +416,7 @@ class SerpSpeedCurveStudioTest {
 
     @Test
     fun `vcp and autosave preserve independent per-clip speed curves, reverse flag, legacy compat, and Room v6`() = runBlocking {
-        assertEquals(6, db.openHelper.readableDatabase.version)
+        assertEquals(7, db.openHelper.readableDatabase.version)
 
         val heroCurve = SerpSpeedPresets.findByName(SerpSpeedPresets.PRESET_HERO)!!
         val clip1 = ProjectCutItem(

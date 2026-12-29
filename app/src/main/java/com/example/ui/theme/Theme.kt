@@ -12,8 +12,8 @@ import androidx.compose.ui.platform.LocalView
 import androidx.core.view.WindowCompat
 
 private val DarkColorScheme = darkColorScheme(
-    primary = NeonIndigo,
-    onPrimary = TextPrimary,
+    primary = CyanGlow,
+    onPrimary = ObsidianBackground,
     primaryContainer = CharcoalSurfaceVariant,
     onPrimaryContainer = TextPrimary,
     secondary = DeepPurple,

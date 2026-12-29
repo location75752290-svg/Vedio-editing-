@@ -42,7 +42,9 @@ import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.ShowChart
 import androidx.compose.material.icons.filled.Speed
+import androidx.compose.material.icons.filled.SportsCricket
 import androidx.compose.material.icons.filled.Verified
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -229,6 +231,7 @@ fun HomeScreenQuickStudioRow(
     onNavigateToRemoveBg: () -> Unit = {},
     onNewProjectClick: () -> Unit = {},
     onNavigateToBasicEditor: () -> Unit = {},
+    onNavigateToCricketPro: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     Column(modifier = modifier.fillMaxWidth().padding(bottom = 6.dp)) {
@@ -297,6 +300,37 @@ fun HomeScreenQuickStudioRow(
                     Column {
                         Text("Basic Editor ✂️", color = TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.Bold)
                         Text("Trim • Split • Crop • Filter • Audio", color = Color(0xFF00E5FF), fontSize = 10.sp)
+                    }
+                }
+            }
+
+            // 0A. Cricket Pro Studio (Matches, Batting, Bowling, Tactical, Tracking, Broadcast)
+            Box(
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(
+                        Brush.horizontalGradient(listOf(Color(0xFF00E676).copy(alpha = 0.28f), Color(0xFF00E5FF).copy(alpha = 0.24f)))
+                    )
+                    .border(1.dp, Color(0xFF00E676), RoundedCornerShape(16.dp))
+                    .clickable { onNavigateToCricketPro() }
+                    .padding(horizontal = 14.dp, vertical = 10.dp)
+                    .testTag("home_cricket_pro_btn")
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(
+                        modifier = Modifier
+                            .size(28.dp)
+                            .clip(CircleShape)
+                            .background(Color(0xFF00E676)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(Icons.Default.SportsCricket, contentDescription = "Cricket Pro Studio", tint = Color.Black, modifier = Modifier.size(16.dp))
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Column {
+                        Text("Cricket Pro Studio", color = TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        Text("Matches • Analysis • Tactics • Broadcast", color = Color(0xFF00E676), fontSize = 10.sp)
                     }
                 }
             }

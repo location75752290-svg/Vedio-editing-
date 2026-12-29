@@ -100,11 +100,25 @@ object MediaUriManager {
         uri: Uri,
         preferredSubdir: String = "imported",
         maxCopyBytes: Long = MAX_IMPORT_COPY_BYTES
+    ): MediaPersistResult = persistOrCopyMediaUriInternal(
+        context = context,
+        uri = uri,
+        preferredSubdir = preferredSubdir,
+        maxCopyBytes = maxCopyBytes,
+        persistPermission = ::tryTakePersistableReadPermission
+    )
+
+    internal suspend fun persistOrCopyMediaUriInternal(
+        context: Context,
+        uri: Uri,
+        preferredSubdir: String = "imported",
+        maxCopyBytes: Long = MAX_IMPORT_COPY_BYTES,
+        persistPermission: (Context, Uri) -> Boolean
     ): MediaPersistResult = withContext(Dispatchers.IO) {
         val scheme = uri.scheme?.lowercase().orEmpty()
         when (scheme) {
             ContentResolver.SCHEME_CONTENT -> {
-                if (tryTakePersistableReadPermission(context, uri)) {
+                if (persistPermission(context, uri)) {
                     return@withContext MediaPersistResult(
                         effectiveUri = uri,
                         isPersisted = true,

@@ -355,8 +355,8 @@ class StoryForgeStudioUpgradeTest {
         assertEquals(4200L, loaded.freezeFrameAtMs)
         assertTrue(loaded.reverseRequested)
 
-        // Room DB version remains 6
-        assertEquals(6, db.openHelper.readableDatabase.version)
+        // Room DB version is now 7 (additive Cricket Pro v6->v7 migration)
+        assertEquals(7, db.openHelper.readableDatabase.version)
 
         // Autosave roundtrip through VisionCutRepository
         val repo = VisionCutRepository(context)

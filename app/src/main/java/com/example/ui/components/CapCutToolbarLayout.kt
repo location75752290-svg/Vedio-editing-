@@ -48,11 +48,13 @@ data class CapCutToolItem(
 )
 
 /**
- * Authentic CapCut-Style Top Bar with:
- * - Back button
- * - Centered Resolution & FPS Selector Pill (e.g. 1080P • 30fps)
- * - Undo & Redo icons
- * - CapCut Signature Export (Upward Arrow) Action Button
+ * Unified dark StoryForge Top Bar with:
+ * - Back button (48dp target)
+ * - Visible ellipsized project name
+ * - Resolution & FPS selector pill
+ * - Undo, Redo, Save, optional AI Director action (restrained cyan, no loud promotional styling)
+ * - Export button
+ * Adapts cleanly between single-row (wide/landscape >= 560dp) and two-row (compact phone 360–412dp).
  */
 @Composable
 fun CapCutTopBar(
@@ -70,214 +72,375 @@ fun CapCutTopBar(
     onAiDirectorClick: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
+    val displayTitle = remember(fileName) {
+        fileName.trim()
+            .substringBeforeLast(".")
+            .ifBlank { "Untitled Project" }
+    }
+    val restrainedCyan = CyanGlow
+
     Surface(
         color = ObsidianBackground,
         modifier = modifier
             .fillMaxWidth()
             .statusBarsPadding()
     ) {
-        BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
-            val isCompactWidth = maxWidth < 395.dp
-            val horizontalPad = if (isCompactWidth) 6.dp else 10.dp
+        Column(modifier = Modifier.fillMaxWidth()) {
+            BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                val isWide = maxWidth >= 560.dp
 
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = horizontalPad, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(if (isCompactWidth) 4.dp else 6.dp)
-            ) {
-                // Back Button
-                IconButton(
-                    onClick = onBackClick,
-                    modifier = Modifier
-                        .size(if (isCompactWidth) 34.dp else 38.dp)
-                        .testTag("capcut_top_back_btn")
-                ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                        contentDescription = "Back",
-                        tint = TextPrimary
-                    )
-                }
-
-                // Middle Pill Cluster: horizontally scrollable if screen is very narrow
-                Row(
-                    modifier = Modifier
-                        .weight(1f)
-                        .horizontalScroll(rememberScrollState()),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(if (isCompactWidth) 4.dp else 6.dp)
-                ) {
-                    // AI Director Button (Sparkle Icon)
-                    if (onAiDirectorClick != null) {
-                        Surface(
-                            onClick = onAiDirectorClick,
-                            shape = RoundedCornerShape(14.dp),
-                            color = RadiantPink.copy(alpha = 0.22f),
-                            border = androidx.compose.foundation.BorderStroke(1.dp, RadiantPink),
-                            modifier = Modifier.testTag("capcut_ai_director_btn")
+                if (isWide) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 8.dp, vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        IconButton(
+                            onClick = onBackClick,
+                            modifier = Modifier.testTag("capcut_top_back_btn")
                         ) {
-                            Row(
-                                modifier = Modifier.padding(
-                                    horizontal = if (isCompactWidth) 7.dp else 9.dp,
-                                    vertical = 5.dp
-                                ),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(3.dp)
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                                contentDescription = "Back",
+                                tint = TextPrimary,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+
+                        Text(
+                            text = displayTitle,
+                            color = TextPrimary,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 6.dp)
+                                .testTag("capcut_project_title")
+                        )
+
+                        ResolutionSelectorPill(
+                            selectedResolution = selectedResolution,
+                            selectedFps = selectedFps,
+                            accent = restrainedCyan,
+                            onClick = onResolutionClick
+                        )
+
+                        if (onAiDirectorClick != null) {
+                            AiDirectorTopAction(
+                                accent = restrainedCyan,
+                                compact = false,
+                                onClick = onAiDirectorClick
+                            )
+                        }
+
+                        IconButton(
+                            onClick = onUndoClick,
+                            enabled = canUndo,
+                            modifier = Modifier.testTag("capcut_undo_btn")
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.Undo,
+                                contentDescription = "Undo",
+                                tint = if (canUndo) TextPrimary else TextMuted.copy(alpha = 0.4f),
+                                modifier = Modifier.size(19.dp)
+                            )
+                        }
+
+                        IconButton(
+                            onClick = onRedoClick,
+                            enabled = canRedo,
+                            modifier = Modifier.testTag("capcut_redo_btn")
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.Redo,
+                                contentDescription = "Redo",
+                                tint = if (canRedo) TextPrimary else TextMuted.copy(alpha = 0.4f),
+                                modifier = Modifier.size(19.dp)
+                            )
+                        }
+
+                        IconButton(
+                            onClick = onSaveProjectClick,
+                            modifier = Modifier.testTag("capcut_save_btn")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Save,
+                                contentDescription = "Save Project (.vcp)",
+                                tint = restrainedCyan,
+                                modifier = Modifier.size(19.dp)
+                            )
+                        }
+
+                        Button(
+                            onClick = onExportClick,
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .heightIn(min = 36.dp)
+                                .testTag("capcut_export_btn"),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = restrainedCyan,
+                                contentColor = ObsidianBackground
+                            ),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.ArrowUpward,
+                                contentDescription = "Export Video",
+                                modifier = Modifier.size(15.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = "Export",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    }
+                } else {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        // Row 1: Back + Project Name + Export
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            IconButton(
+                                onClick = onBackClick,
+                                modifier = Modifier.testTag("capcut_top_back_btn")
                             ) {
                                 Icon(
-                                    imageVector = Icons.Default.AutoAwesome,
-                                    contentDescription = "AI Director",
-                                    tint = RadiantPink,
+                                    imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                                    contentDescription = "Back",
+                                    tint = TextPrimary,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+
+                            Text(
+                                text = displayTitle,
+                                color = TextPrimary,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .padding(horizontal = 4.dp)
+                                    .testTag("capcut_project_title")
+                            )
+
+                            Button(
+                                onClick = onExportClick,
+                                modifier = Modifier
+                                    .padding(end = 6.dp)
+                                    .minimumInteractiveComponentSize()
+                                    .heightIn(min = 34.dp)
+                                    .testTag("capcut_export_btn"),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = restrainedCyan,
+                                    contentColor = ObsidianBackground
+                                ),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                shape = RoundedCornerShape(10.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.ArrowUpward,
+                                    contentDescription = "Export Video",
                                     modifier = Modifier.size(14.dp)
                                 )
+                                Spacer(modifier = Modifier.width(4.dp))
                                 Text(
-                                    text = "AI Director",
-                                    color = Color.White,
-                                    fontSize = if (isCompactWidth) 10.sp else 11.sp,
+                                    text = "Export",
+                                    fontSize = 12.sp,
                                     fontWeight = FontWeight.Bold,
                                     maxLines = 1,
                                     softWrap = false
                                 )
                             }
                         }
-                    }
 
-                    // CapCut Resolution & FPS Selector Pill
-                    Surface(
-                        onClick = onResolutionClick,
-                        shape = RoundedCornerShape(14.dp),
-                        color = CharcoalSurfaceVariant,
-                        border = androidx.compose.foundation.BorderStroke(1.dp, GlassBorder),
-                        modifier = Modifier.testTag("capcut_resolution_pill")
-                    ) {
+                        // Row 2: Resolution selector + Undo / Redo / Save / AI Director (scrollable fallback)
                         Row(
-                            modifier = Modifier.padding(
-                                horizontal = if (isCompactWidth) 7.dp else 10.dp,
-                                vertical = 5.dp
-                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(CharcoalSurface.copy(alpha = 0.65f))
+                                .padding(horizontal = 8.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(3.dp)
+                            horizontalArrangement = Arrangement.SpaceBetween
                         ) {
-                            Text(
-                                text = selectedResolution,
-                                color = Color.White,
-                                fontSize = if (isCompactWidth) 10.sp else 12.sp,
-                                fontWeight = FontWeight.Bold,
-                                maxLines = 1,
-                                softWrap = false
-                            )
-                            Text(
-                                text = "•",
-                                color = TextMuted,
-                                fontSize = 10.sp,
-                                maxLines = 1
-                            )
-                            Text(
-                                text = "${selectedFps}fps",
-                                color = cyanAccent,
-                                fontSize = if (isCompactWidth) 10.sp else 12.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                softWrap = false
-                            )
-                            Icon(
-                                imageVector = Icons.Default.ArrowDropDown,
-                                contentDescription = "Resolution Options",
-                                tint = TextSecondary,
-                                modifier = Modifier.size(15.dp)
-                            )
+                            Row(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .horizontalScroll(rememberScrollState()),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                ResolutionSelectorPill(
+                                    selectedResolution = selectedResolution,
+                                    selectedFps = selectedFps,
+                                    accent = restrainedCyan,
+                                    onClick = onResolutionClick
+                                )
+
+                                if (onAiDirectorClick != null) {
+                                    AiDirectorTopAction(
+                                        accent = restrainedCyan,
+                                        compact = true,
+                                        onClick = onAiDirectorClick
+                                    )
+                                }
+                            }
+
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                IconButton(
+                                    onClick = onUndoClick,
+                                    enabled = canUndo,
+                                    modifier = Modifier.testTag("capcut_undo_btn")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Filled.Undo,
+                                        contentDescription = "Undo",
+                                        tint = if (canUndo) TextPrimary else TextMuted.copy(alpha = 0.4f),
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+
+                                IconButton(
+                                    onClick = onRedoClick,
+                                    enabled = canRedo,
+                                    modifier = Modifier.testTag("capcut_redo_btn")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Filled.Redo,
+                                        contentDescription = "Redo",
+                                        tint = if (canRedo) TextPrimary else TextMuted.copy(alpha = 0.4f),
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+
+                                IconButton(
+                                    onClick = onSaveProjectClick,
+                                    modifier = Modifier.testTag("capcut_save_btn")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Save,
+                                        contentDescription = "Save Project (.vcp)",
+                                        tint = restrainedCyan,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
                         }
                     }
                 }
-
-                // Action Cluster: Undo, Redo, Save, Export
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(2.dp)
-                ) {
-                    // Undo
-                    IconButton(
-                        onClick = onUndoClick,
-                        enabled = canUndo,
-                        modifier = Modifier
-                            .size(if (isCompactWidth) 30.dp else 34.dp)
-                            .testTag("capcut_undo_btn")
-                    ) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Filled.Undo,
-                            contentDescription = "Undo",
-                            tint = if (canUndo) TextPrimary else TextMuted.copy(alpha = 0.4f),
-                            modifier = Modifier.size(if (isCompactWidth) 16.dp else 18.dp)
-                        )
-                    }
-
-                    // Redo
-                    IconButton(
-                        onClick = onRedoClick,
-                        enabled = canRedo,
-                        modifier = Modifier
-                            .size(if (isCompactWidth) 30.dp else 34.dp)
-                            .testTag("capcut_redo_btn")
-                    ) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Filled.Redo,
-                            contentDescription = "Redo",
-                            tint = if (canRedo) TextPrimary else TextMuted.copy(alpha = 0.4f),
-                            modifier = Modifier.size(if (isCompactWidth) 16.dp else 18.dp)
-                        )
-                    }
-
-                    // Save Project (.vcp)
-                    IconButton(
-                        onClick = onSaveProjectClick,
-                        modifier = Modifier
-                            .size(if (isCompactWidth) 30.dp else 34.dp)
-                            .testTag("capcut_save_btn")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Save,
-                            contentDescription = "Save Project (.vcp)",
-                            tint = ElectricBlue,
-                            modifier = Modifier.size(if (isCompactWidth) 16.dp else 18.dp)
-                        )
-                    }
-
-                    Spacer(modifier = Modifier.width(2.dp))
-
-                    // CapCut Blue Upward Arrow Export Video Button
-                    Button(
-                        onClick = onExportClick,
-                        modifier = Modifier
-                            .height(34.dp)
-                            .testTag("capcut_export_btn"),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = ElectricBlue,
-                            contentColor = Color.White
-                        ),
-                        contentPadding = PaddingValues(
-                            horizontal = if (isCompactWidth) 8.dp else 12.dp,
-                            vertical = 0.dp
-                        ),
-                        shape = RoundedCornerShape(10.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.ArrowUpward,
-                            contentDescription = "Export Video",
-                            modifier = Modifier.size(14.dp)
-                        )
-                        Spacer(modifier = Modifier.width(3.dp))
-                        Text(
-                            text = "Export Video",
-                            fontSize = if (isCompactWidth) 11.sp else 12.sp,
-                            fontWeight = FontWeight.Bold,
-                            maxLines = 1,
-                            softWrap = false
-                        )
-                    }
-                }
             }
+
+            HorizontalDivider(thickness = 1.dp, color = GlassBorder)
+        }
+    }
+}
+
+@Composable
+private fun ResolutionSelectorPill(
+    selectedResolution: String,
+    selectedFps: Int,
+    accent: Color,
+    onClick: () -> Unit
+) {
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(10.dp),
+        color = CharcoalSurfaceVariant,
+        border = androidx.compose.foundation.BorderStroke(1.dp, GlassBorder),
+        modifier = Modifier
+            .minimumInteractiveComponentSize()
+            .testTag("capcut_resolution_pill")
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(3.dp)
+        ) {
+            Text(
+                text = selectedResolution,
+                color = TextPrimary,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                softWrap = false
+            )
+            Text(
+                text = "•",
+                color = TextMuted,
+                fontSize = 10.sp,
+                maxLines = 1
+            )
+            Text(
+                text = "${selectedFps}fps",
+                color = accent,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                softWrap = false
+            )
+            Icon(
+                imageVector = Icons.Default.ArrowDropDown,
+                contentDescription = "Resolution Options",
+                tint = TextSecondary,
+                modifier = Modifier.size(15.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun AiDirectorTopAction(
+    accent: Color,
+    compact: Boolean,
+    onClick: () -> Unit
+) {
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(10.dp),
+        color = CharcoalSurfaceVariant,
+        border = androidx.compose.foundation.BorderStroke(1.dp, accent.copy(alpha = 0.45f)),
+        modifier = Modifier
+            .minimumInteractiveComponentSize()
+            .testTag("capcut_ai_director_btn")
+    ) {
+        Row(
+            modifier = Modifier.padding(
+                horizontal = if (compact) 8.dp else 10.dp,
+                vertical = 6.dp
+            ),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Default.AutoAwesome,
+                contentDescription = "AI Tools",
+                tint = accent,
+                modifier = Modifier.size(14.dp)
+            )
+            Text(
+                text = if (compact) "AI" else "AI Director",
+                color = TextPrimary,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                softWrap = false
+            )
         }
     }
 }
@@ -648,16 +811,22 @@ fun CapCutClipSubToolbar(
             IconButton(
                 onClick = onBackToMain,
                 modifier = Modifier
-                    .size(38.dp)
-                    .background(CharcoalSurfaceVariant, CircleShape)
+                    .size(48.dp)
                     .testTag("capcut_clip_back_to_main")
             ) {
-                Icon(
-                    imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                    contentDescription = "Back to Main",
-                    tint = TextPrimary,
-                    modifier = Modifier.size(18.dp)
-                )
+                Box(
+                    modifier = Modifier
+                        .size(38.dp)
+                        .background(CharcoalSurfaceVariant, CircleShape),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                        contentDescription = "Back to Main",
+                        tint = TextPrimary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
             }
 
             Spacer(modifier = Modifier.width(2.dp))
@@ -680,6 +849,15 @@ fun CapCutClipSubToolbar(
             CapCutToolbarIconButton("Newton's", Icons.Default.GraphicEq, "PRO", false, cyanAccent, onNewtonClick)
             CapCutToolbarIconButton("Speed", Icons.Default.Speed, null, false, ElectricBlue, onSpeedClick)
             CapCutToolbarIconButton("Volume", Icons.Default.VolumeUp, null, false, cyanAccent, onVolumeClick)
+            CapCutToolbarIconButton(
+                title = "Audio Studio",
+                icon = Icons.Default.GraphicEq,
+                badge = if (isAudioStudioActive) "DSP" else "PRO",
+                isSelected = isAudioStudioActive,
+                accentColor = Color(0xFF00E676),
+                onClick = onAudioStudioClick,
+                modifier = Modifier.testTag("capcut_clip_audio_studio_btn")
+            )
             CapCutToolbarIconButton("Cutout", Icons.Default.BlurLinear, null, false, Color(0xFF00E676), onCutoutClick)
             CapCutToolbarIconButton("Voice FX", Icons.Default.Mic, null, false, purpleAccent, onVoiceFxClick)
             CapCutToolbarIconButton("Animation", Icons.Default.Animation, null, false, goldAccent, onAnimationClick)
@@ -751,10 +929,11 @@ fun CapCutToolbarIconButton(
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
         modifier = modifier
-            .width(58.dp)
+            .widthIn(min = 58.dp)
+            .heightIn(min = 48.dp)
             .clip(RoundedCornerShape(12.dp))
             .clickable { onClick() }
-            .padding(vertical = 4.dp)
+            .padding(vertical = 4.dp, horizontal = 2.dp)
     ) {
         Box(
             modifier = Modifier

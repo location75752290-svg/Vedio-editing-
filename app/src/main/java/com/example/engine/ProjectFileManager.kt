@@ -484,13 +484,91 @@ object ProjectFileManager {
                 filterName = cut.filterName ?: "Normal",
                 filterIntensity = if (cut.filterIntensity.isFinite()) cut.filterIntensity.coerceIn(0f, 1f) else 1.0f,
                 speed = if (cut.speed.isFinite() && cut.speed > 0f) cut.speed else 1.0f,
-                perFilterIntensities = cut.perFilterIntensities ?: emptyMap()
+                perFilterIntensities = cut.perFilterIntensities ?: emptyMap(),
+                transitionToNext = cut.transitionToNext?.let { tr ->
+                    tr.copy(
+                        type = (tr.type ?: com.example.domain.model.ClipTransitionConfig.TYPE_CROSS_DISSOLVE)
+                            .ifBlank { com.example.domain.model.ClipTransitionConfig.TYPE_NONE },
+                        durationMs = tr.durationMs.coerceIn(0L, 4000L),
+                        direction = tr.direction ?: "Left"
+                    )
+                },
+                incomingTransition = cut.incomingTransition?.let { tr ->
+                    tr.copy(
+                        type = (tr.type ?: com.example.domain.model.ClipTransitionConfig.TYPE_FADE_IN)
+                            .ifBlank { com.example.domain.model.ClipTransitionConfig.TYPE_NONE },
+                        durationMs = tr.durationMs.coerceIn(0L, 4000L),
+                        direction = tr.direction ?: "Left"
+                    )
+                },
+                clipEffects = cut.clipEffects?.let { fx ->
+                    fx.copy(
+                        capCutFx = fx.capCutFx ?: "None",
+                        clipAnimation = fx.clipAnimation ?: "None",
+                        blurAmount = if (fx.blurAmount.isFinite()) fx.blurAmount.coerceIn(0f, 100f) else 0f
+                    )
+                }
             )
         }
         val safeText = (raw.text ?: emptyList()).filterNotNull().map { t ->
             t.copy(
+                text = t.text ?: "",
+                colorHex = (t.colorHex ?: "#FFFFFF").ifBlank { "#FFFFFF" },
+                fontSizeSp = if (t.fontSizeSp.isFinite() && t.fontSizeSp > 0f) t.fontSizeSp.coerceIn(8f, 120f) else 24f,
                 fontName = t.fontName ?: "Medium",
-                fontStyle = t.fontStyle ?: "Sans"
+                fontStyle = t.fontStyle ?: "Sans",
+                backgroundColorHex = (t.backgroundColorHex ?: "#00000000").ifBlank { "#00000000" },
+                strokeColorHex = (t.strokeColorHex ?: "#000000").ifBlank { "#000000" },
+                strokeWidth = if (t.strokeWidth.isFinite()) t.strokeWidth.coerceIn(0f, 24f) else 0f,
+                opacity = if (t.opacity.isFinite()) t.opacity.coerceIn(0f, 1f) else 1f,
+                rotationDegrees = if (t.rotationDegrees.isFinite()) t.rotationDegrees else 0f,
+                scale = if (t.scale.isFinite() && t.scale > 0f) t.scale.coerceIn(0.1f, 5f) else 1f,
+                alignment = (t.alignment ?: "Center").ifBlank { "Center" },
+                entryAnimation = (t.entryAnimation ?: "None").ifBlank { "None" },
+                exitAnimation = (t.exitAnimation ?: "None").ifBlank { "None" },
+                textAnimation = (t.textAnimation ?: "None").ifBlank { "None" }
+            )
+        }
+        val safeMultitrack = raw.multitrackState?.let { mt ->
+            val safeOverlays = (mt.overlayClips ?: emptyList()).filterNotNull().map { ov ->
+                ov.copy(
+                    label = ov.label ?: "Overlay",
+                    uri = ov.uri ?: "",
+                    durationMs = ov.durationMs.coerceAtLeast(TimelineOverlayClip.MIN_CLIP_DURATION_MS),
+                    opacity = if (ov.opacity.isFinite()) ov.opacity.coerceIn(0f, 1f) else 1f,
+                    scale = if (ov.scale.isFinite()) ov.scale.coerceIn(0.08f, 2f) else 0.35f,
+                    anchorX = if (ov.anchorX.isFinite()) ov.anchorX.coerceIn(0f, 1f) else 0.78f,
+                    anchorY = if (ov.anchorY.isFinite()) ov.anchorY.coerceIn(0f, 1f) else 0.78f,
+                    cropMode = (ov.cropMode ?: "Fit").ifBlank { "Fit" },
+                    cornerPreset = (ov.cornerPreset ?: "Bottom-Right").ifBlank { "Bottom-Right" },
+                    volumePercent = if (ov.volumePercent.isFinite()) ov.volumePercent.coerceIn(0f, 200f) else 100f
+                )
+            }
+            val safeMtTexts = (mt.textClips ?: emptyList()).filterNotNull().map { t ->
+                t.copy(
+                    text = t.text ?: "",
+                    colorHex = (t.colorHex ?: "#FFFFFF").ifBlank { "#FFFFFF" },
+                    fontSizeSp = if (t.fontSizeSp.isFinite() && t.fontSizeSp > 0f) t.fontSizeSp.coerceIn(8f, 120f) else 24f,
+                    fontName = t.fontName ?: "Medium",
+                    fontStyle = t.fontStyle ?: "Sans",
+                    backgroundColorHex = (t.backgroundColorHex ?: "#00000000").ifBlank { "#00000000" },
+                    strokeColorHex = (t.strokeColorHex ?: "#000000").ifBlank { "#000000" },
+                    strokeWidth = if (t.strokeWidth.isFinite()) t.strokeWidth.coerceIn(0f, 24f) else 0f,
+                    opacity = if (t.opacity.isFinite()) t.opacity.coerceIn(0f, 1f) else 1f,
+                    rotationDegrees = if (t.rotationDegrees.isFinite()) t.rotationDegrees else 0f,
+                    scale = if (t.scale.isFinite() && t.scale > 0f) t.scale.coerceIn(0.1f, 5f) else 1f,
+                    alignment = (t.alignment ?: "Center").ifBlank { "Center" },
+                    entryAnimation = (t.entryAnimation ?: "None").ifBlank { "None" },
+                    exitAnimation = (t.exitAnimation ?: "None").ifBlank { "None" },
+                    textAnimation = (t.textAnimation ?: "None").ifBlank { "None" }
+                )
+            }
+            mt.copy(
+                trackSettings = mt.trackSettings ?: MultitrackTimelineState.defaultTrackSettings(),
+                overlayClips = safeOverlays,
+                textClips = safeMtTexts,
+                selectedTrackId = mt.selectedTrackId ?: TimelineTrackIds.V1_MAIN,
+                selectedItemId = mt.selectedItemId ?: ""
             )
         }
         val safeSpeed = if (raw.speed.isFinite() && raw.speed > 0f) raw.speed else 1.0f
@@ -520,7 +598,8 @@ object ProjectFileManager {
             filePath = raw.filePath ?: "",
             pipOverlayUri = raw.pipOverlayUri ?: "",
             freezeFrameUri = raw.freezeFrameUri ?: "",
-            freezeFrameDurationSec = if (raw.freezeFrameDurationSec.isFinite()) raw.freezeFrameDurationSec.coerceAtLeast(0f) else 0f
+            freezeFrameDurationSec = if (raw.freezeFrameDurationSec.isFinite()) raw.freezeFrameDurationSec.coerceAtLeast(0f) else 0f,
+            multitrackState = safeMultitrack
         )
     }
 
@@ -798,6 +877,33 @@ object ProjectFileManager {
         }
         if (project.bgRemover.replaceBgUri.isNotBlank()) {
             uris.add(project.bgRemover.replaceBgUri.trim())
+        }
+        if (project.pipOverlayUri.isNotBlank()) {
+            uris.add(project.pipOverlayUri.trim())
+        }
+        if (project.freezeFrameUri.isNotBlank()) {
+            uris.add(project.freezeFrameUri.trim())
+        }
+        project.motionTracking?.attachments?.forEach { att ->
+            if (att.imageUri.isNotBlank()) uris.add(att.imageUri.trim())
+        }
+        project.audioStudio?.tracks?.forEach { track ->
+            track.clips.forEach { clip ->
+                if (clip.uri.isNotBlank()) uris.add(clip.uri.trim())
+            }
+        }
+        project.cuts.forEach { cut ->
+            cut.motionTracking?.attachments?.forEach { att ->
+                if (att.imageUri.isNotBlank()) uris.add(att.imageUri.trim())
+            }
+            cut.audioStudio?.tracks?.forEach { track ->
+                track.clips.forEach { clip ->
+                    if (clip.uri.isNotBlank()) uris.add(clip.uri.trim())
+                }
+            }
+        }
+        project.multitrackState?.overlayClips?.forEach { ov ->
+            if (ov.uri.isNotBlank()) uris.add(ov.uri.trim())
         }
         return uris
     }

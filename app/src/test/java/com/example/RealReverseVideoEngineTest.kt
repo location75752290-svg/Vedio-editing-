@@ -357,8 +357,8 @@ class RealReverseVideoEngineTest {
 
     @Test
     fun `vcp and autosave roundtrip preserve independent per-clip reverse state and legacy files default false`() = runBlocking {
-        // Confirm Room database version remains 6
-        assertEquals(6, db.openHelper.readableDatabase.version)
+        // Confirm Room database version is now 7 (additive Cricket Pro v6->v7 migration)
+        assertEquals(7, db.openHelper.readableDatabase.version)
 
         val clip1 = ProjectCutItem(id = "seg_1", label = "Clip 1", startMs = 0L, endMs = 4_000L, isReversed = false)
         val clip2 = ProjectCutItem(id = "seg_2", label = "Clip 2", startMs = 4_000L, endMs = 9_000L, isReversed = true)

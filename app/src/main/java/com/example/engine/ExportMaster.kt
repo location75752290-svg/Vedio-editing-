@@ -695,12 +695,12 @@ class ExportWorker(
                 return@withContext Result.failure()
             }
 
-            exportMaster?.updateJobStatus(jobId, ExportJobStatus.EXPORTING, progress = 10, statusMessage = "Copying source video bytes...")
+            exportMaster?.updateJobStatus(jobId, ExportJobStatus.EXPORTING, progress = 10, statusMessage = "Raw source copy (unrendered)...")
             setForeground(createForegroundInfo(projectTitle, 5, "Validating source video..."))
             setProgress(
                 Data.Builder()
                     .putInt("PROGRESS", 10)
-                    .putString("STATUS_MSG", "Copying source video bytes...")
+                    .putString("STATUS_MSG", "Raw source copy (edits require editor export)...")
                     .build()
             )
 
@@ -768,7 +768,7 @@ class ExportWorker(
                 jobId = jobId,
                 status = ExportJobStatus.COMPLETED,
                 progress = 100,
-                statusMessage = "Video saved successfully!",
+                statusMessage = "Source video saved (unrendered copy)",
                 outputGalleryUri = galleryUri.toString()
             )
             showCompletedNotification(projectTitle, galleryUri)

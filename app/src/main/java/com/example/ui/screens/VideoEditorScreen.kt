@@ -112,6 +112,7 @@ import androidx.compose.material.icons.filled.TextFields
 import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material.icons.filled.ZoomIn
 import androidx.compose.material.icons.filled.ZoomOut
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -119,6 +120,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -130,6 +132,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -142,8 +145,10 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.movableContentOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -237,6 +242,7 @@ import com.example.ui.components.GlassCard
 import com.example.ui.components.LiveCaptionPreviewOverlay
 import com.example.ui.theme.CharcoalSurface
 import com.example.ui.theme.CharcoalSurfaceVariant
+import com.example.ui.theme.CyanGlow
 import com.example.ui.theme.DeepPurple
 import com.example.ui.theme.ElectricBlue
 import com.example.ui.theme.GlassBorder
@@ -386,7 +392,9 @@ data class VideoProjectState(
     val activeMotionTracking: com.example.engine.MotionTrackingConfig = com.example.engine.MotionTrackingConfig(),
     val activeObjectRemoval: com.example.engine.ObjectRemovalConfig = com.example.engine.ObjectRemovalConfig(),
     val activeSmartCut: com.example.engine.SmartCutConfig = com.example.engine.SmartCutConfig(),
-    val activeAudioStudio: com.example.engine.AudioStudioConfig = com.example.engine.AudioStudioConfig()
+    val activeAudioStudio: com.example.engine.AudioStudioConfig = com.example.engine.AudioStudioConfig(),
+    val activeColorGrading: com.example.engine.ColorGradingConfig = com.example.engine.ColorGradingConfig(),
+    val multitrackState: com.example.engine.MultitrackTimelineState = com.example.engine.MultitrackTimelineState()
 )
 
 fun interpolateKeyframe(keyframes: List<Keyframe>, currentTimeMs: Long): Keyframe {
@@ -548,7 +556,17 @@ private fun createVideoEffectsList(
     overlayFontStyle: String = "Sans",
     bgBlurAmount: Float = 0f,
     pipOverlayBitmap: Bitmap? = null,
-    compareOriginal: Boolean = false
+    compareOriginal: Boolean = false,
+    proColorGrading: com.example.engine.ColorGradingConfig? = null,
+    timelineOffsetMs: Long = 0L,
+    textLayers: List<com.example.domain.model.ProjectTextOverlay> = emptyList(),
+    v2Overlays: List<com.example.engine.TimelineOverlayClip> = emptyList(),
+    clipEffects: com.example.domain.model.ClipEffectsConfig? = null,
+    fadeInDurationMs: Long = 0L,
+    fadeOutDurationMs: Long = 0L,
+    clipDurationMs: Long = 0L,
+    extraTransitionEffect: Effect? = null,
+    context: Context? = null
 ): List<Effect> {
     val overlayDims = computeExportOverlayDimensions(
         resolution = resolution,
@@ -559,6 +577,8 @@ private fun createVideoEffectsList(
 
     val gradeConfig = if (compareOriginal) {
         SerpProGradeConfig()
+    } else if (clipEffects != null) {
+        com.example.engine.Stage6PerClipEffectsEngine.toSerpProGrade(clipEffects)
     } else {
         SerpProGradeConfig.fromLegacyValues(
             adjBrightness = adjBrightness,
@@ -588,16 +608,79 @@ private fun createVideoEffectsList(
             flipHorizontal = flipHorizontal,
             flipVertical = flipVertical,
             resolution = resolution,
-            selectedCapCutFx = selectedCapCutFx,
+            selectedCapCutFx = if (compareOriginal) "None" else selectedCapCutFx,
             bgBlurAmount = bgBlurAmount,
-            pipOverlayBitmap = pipOverlayBitmap
+            pipOverlayBitmap = if (v2Overlays.isNotEmpty()) null else pipOverlayBitmap,
+            proColorGrading = if (compareOriginal) null else proColorGrading,
+            clipEffects = if (compareOriginal) null else clipEffects,
+            fadeInDurationMs = fadeInDurationMs,
+            fadeOutDurationMs = fadeOutDurationMs,
+            clipDurationMs = clipDurationMs
         ),
         overlayWidth = overlayDims.width,
         overlayHeight = overlayDims.height
     )
 
-    // Burn keyframed text/sticker overlay onto video using cached BitmapOverlay + OverlayEffect
-    if (overlayText.isNotBlank() || stickerEmoji.isNotBlank()) {
+    // Inter-clip dual-sampler GL transition shader when rendering an overlap junction chunk
+    if (extraTransitionEffect != null) {
+        effects.add(extraTransitionEffect)
+    }
+
+    // Stage 6 V2 Video PiP & Image Overlays (decoded synchronized video textures + cropped images)
+    if (context != null && v2Overlays.isNotEmpty()) {
+        val activePipOverlays = v2Overlays
+            .filter { it.isEnabled && it.uri.isNotBlank() }
+            .sortedBy { it.zOrder }
+            .map { clip ->
+                com.example.engine.VideoPipTextureOverlay(
+                    context = context,
+                    clip = clip,
+                    itemTimelineOffsetMs = timelineOffsetMs
+                ) as TextureOverlay
+            }
+        if (activePipOverlays.isNotEmpty()) {
+            effects.add(OverlayEffect(activePipOverlays))
+        }
+    }
+
+    // Stage 6 Multi-layer Text overlay using global timeline offset (falls back to legacy single text)
+    if (textLayers.any { it.isEnabled && it.text.isNotBlank() }) {
+        try {
+            val multiTextCache = CachedOverlayBitmapProvider<Pair<Any, Long>> { (_, timeMs) ->
+                com.example.engine.Stage6TextEngine.renderMultiTextLayersBitmap(
+                    layers = textLayers,
+                    timeMs = timeMs,
+                    width = overlayDims.width,
+                    height = overlayDims.height
+                )
+            }
+            val multiTextOverlay = object : BitmapOverlay() {
+                private var lastKey: Any? = null
+                private var lastBitmap: Bitmap? = null
+
+                override fun getBitmap(presentationTimeUs: Long): Bitmap {
+                    val globalMs = timelineOffsetMs + (presentationTimeUs / 1000L)
+                    val key = com.example.engine.Stage6TextEngine.multiTextCacheKey(
+                        layers = textLayers,
+                        timeMs = globalMs,
+                        width = overlayDims.width,
+                        height = overlayDims.height
+                    ) ?: return EmptyOverlayBitmapHolder.get()
+                    val existing = lastBitmap
+                    if (key == lastKey && existing != null && !existing.isRecycled) {
+                        return existing
+                    }
+                    val rendered = multiTextCache.getOrCreate(key to globalMs)
+                    lastKey = key
+                    lastBitmap = rendered
+                    return rendered
+                }
+            }
+            effects.add(OverlayEffect(listOf(multiTextOverlay as TextureOverlay)))
+        } catch (e: Exception) {
+            e.printStackTrace()
+        }
+    } else if (overlayText.isNotBlank() || stickerEmoji.isNotBlank()) {
         try {
             if (keyframes.isNotEmpty()) {
                 val keyframeCache = CachedOverlayBitmapProvider<List<Float>> { key ->
@@ -622,7 +705,7 @@ private fun createVideoEffectsList(
                 }
                 val dynamicOverlay = object : BitmapOverlay() {
                     override fun getBitmap(presentationTimeUs: Long): Bitmap {
-                        val timeMs = presentationTimeUs / 1000L
+                        val timeMs = timelineOffsetMs + (presentationTimeUs / 1000L)
                         val interpolated = interpolateKeyframe(keyframes, timeMs)
                         val quantizedKey = listOf(
                             interpolated.x.roundToInt().toFloat(),
@@ -655,7 +738,7 @@ private fun createVideoEffectsList(
         }
     }
 
-    // 7. Burn Auto-Captions overlay onto video using cached BitmapOverlay + OverlayEffect
+    // 7. Burn Auto-Captions overlay onto video using global timeline timeMs
     if (showCaptions && captions.isNotEmpty()) {
         try {
             val captionBitmapCache = CachedOverlayBitmapProvider<Pair<Any, Long>> { (_, timeMs) ->
@@ -672,7 +755,7 @@ private fun createVideoEffectsList(
                 private var lastBitmap: Bitmap? = null
 
                 override fun getBitmap(presentationTimeUs: Long): Bitmap {
-                    val timeMs = presentationTimeUs / 1000L
+                    val timeMs = timelineOffsetMs + (presentationTimeUs / 1000L)
                     val key = AutoCaptionEngine.captionCacheKey(
                         captions = captions,
                         currentMs = timeMs,
@@ -696,7 +779,7 @@ private fun createVideoEffectsList(
         }
     }
 
-    // 8. Burn Video Sketches (3-sec drawing overlays) onto video using cached BitmapOverlay + OverlayEffect
+    // 8. Burn Video Sketches (3-sec drawing overlays) onto video using global timeline timeMs
     if (sketches.isNotEmpty()) {
         try {
             val sketchBitmapCache = CachedOverlayBitmapProvider<Pair<Any, Long>> { (_, timeMs) ->
@@ -712,7 +795,7 @@ private fun createVideoEffectsList(
                 private var lastBitmap: Bitmap? = null
 
                 override fun getBitmap(presentationTimeUs: Long): Bitmap {
-                    val timeMs = presentationTimeUs / 1000L
+                    val timeMs = timelineOffsetMs + (presentationTimeUs / 1000L)
                     val key = com.example.engine.VideoSketchEngine.sketchCacheKey(
                         sketches = sketches,
                         currentMs = timeMs,
@@ -792,6 +875,8 @@ fun VideoEditorScreen(
 
     // Active tool panel ("cut", "crop", "speed", "filter", "transitions", "text", "music", "export", or null)
     var activeTool by remember { mutableStateOf<String?>(null) }
+    var isFullscreenPreview by remember { mutableStateOf(false) }
+    var showPreviewGuides by remember { mutableStateOf(false) }
     // SERP HD Pro Filter Studio & 11-Channel Color Adjustments state
     var selectedSpeed by remember { mutableFloatStateOf(1.0f) }
     var selectedFilter by remember { mutableStateOf("Normal") }
@@ -933,8 +1018,6 @@ fun VideoEditorScreen(
 
     // AI Background Remover & Green Screen state
     var bgRemoverConfig by remember { mutableStateOf(com.example.engine.BgRemoverConfig()) }
-    var isCutoutProcessing by remember { mutableStateOf(false) }
-    var cutoutProgressMsg by remember { mutableStateOf("") }
 
     // CapCut / SERP Pro Speed & Velocity Curve state
     var selectedSpeedCurve by remember { mutableStateOf("Standard") }
@@ -979,6 +1062,40 @@ fun VideoEditorScreen(
     // SERP Pro Audio Studio state
     var activeAudioStudio by remember { mutableStateOf(com.example.engine.AudioStudioConfig()) }
     var audioStudioBeforeOpen by remember { mutableStateOf<com.example.engine.AudioStudioConfig?>(null) }
+    var pendingAudioAddTrackType by remember { mutableStateOf<com.example.engine.AudioTrackType?>(null) }
+    val v1LiveDspProcessor = remember { com.example.engine.SerpDspAudioProcessor(alwaysActiveInGraph = true) }
+    val musicLiveDspProcessor = remember { com.example.engine.SerpDspAudioProcessor(alwaysActiveInGraph = true) }
+
+    // SERP Pro Color Grading state (per-clip, persisted via VCP + sidecar)
+    var activeColorGrading by remember { mutableStateOf(com.example.engine.ColorGradingConfig()) }
+    var colorGradingBeforeOpen by remember { mutableStateOf<com.example.engine.ColorGradingConfig?>(null) }
+
+    // Stage 4 SERP Pro Multitrack Timeline state (canonical VCP + autosave backed)
+    var multitrackState by remember { mutableStateOf(com.example.engine.MultitrackTimelineState()) }
+    var selectedTransitionJunctionIndex by remember { mutableIntStateOf(0) }
+    var transitionDraft by remember { mutableStateOf(com.example.domain.model.ClipTransitionConfig(enabled = false)) }
+    var isPreviewingTransition by remember { mutableStateOf(false) }
+    var transitionPreviewProgress by remember { mutableFloatStateOf(0f) }
+    var selectedTextLayerId by remember { mutableStateOf("") }
+    var selectedOverlayClipId by remember { mutableStateOf("") }
+    var activeClipEffectsWindow by remember { mutableStateOf(com.example.domain.model.ClipEffectsConfig()) }
+
+    LaunchedEffect(isPreviewingTransition, transitionDraft) {
+        if (isPreviewingTransition) {
+            val durMs = transitionDraft.durationMs.coerceIn(200L, 2500L)
+            val steps = (durMs / 16L).coerceAtLeast(10L)
+            for (step in 0..steps.toInt()) {
+                if (!isPreviewingTransition) break
+                transitionPreviewProgress = step.toFloat() / steps.toFloat()
+                kotlinx.coroutines.delay(16L)
+            }
+            transitionPreviewProgress = 0f
+            isPreviewingTransition = false
+        }
+    }
+
+    var pendingTimelineDeleteTarget by remember { mutableStateOf<Pair<String, String>?>(null) } // (trackId, itemId)
+    var pendingTimelineDeleteLabel by remember { mutableStateOf("") }
     var trackingBeforeOpen by remember { mutableStateOf<com.example.engine.MotionTrackingConfig?>(null) }
     var trackingJob by remember { mutableStateOf<Job?>(null) }
     var isTrackingRunning by remember { mutableStateOf(false) }
@@ -995,18 +1112,23 @@ fun VideoEditorScreen(
         val attId = pendingTrackingImageAttId
         pendingTrackingImageAttId = null
         if (pickedUri != null && attId != null) {
-            runCatching {
-                context.contentResolver.takePersistableUriPermission(
-                    pickedUri,
-                    Intent.FLAG_GRANT_READ_URI_PERMISSION
-                )
-            }
-            activeMotionTracking = activeMotionTracking.copy(
-                attachments = activeMotionTracking.attachments.map { att ->
-                    if (att.id == attId) att.copy(imageUri = pickedUri.toString()) else att
+            coroutineScope.launch {
+                val persistResult = MediaUriManager.persistOrCopyMediaUri(context, pickedUri, "images")
+                if (!persistResult.isPersisted) {
+                    val errMsg = persistResult.warningMessage
+                        ?: "Could not persist access to the selected image. Choose a different image."
+                    Toast.makeText(context, errMsg, Toast.LENGTH_LONG).show()
+                    return@launch
                 }
-            )
-            Toast.makeText(context, "Image attached to tracked path.", Toast.LENGTH_SHORT).show()
+                activeMotionTracking = activeMotionTracking.copy(
+                    attachments = activeMotionTracking.attachments.map { att ->
+                        if (att.id == attId) att.copy(imageUri = persistResult.effectiveUri.toString()) else att
+                    }
+                )
+                val msg = persistResult.warningMessage?.let { "Image attached. $it" }
+                    ?: "Image attached to tracked path."
+                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+            }
         }
     }
 
@@ -1069,7 +1191,7 @@ fun VideoEditorScreen(
     var sketchDurationMs by remember { mutableLongStateOf(3000L) }
 
     // Tools List: Cut, Watermark, 3D Spatial, Stem Audio, Hollywood, Newton, Crop, Speed, Adjust, Filter, Effects, Voice FX, BG Remover, Transitions, Text, Shayari, Sketch, Captions, Music, Export
-    val textToolbarLabel = if (keyframes.isNotEmpty()) "Text (♦${keyframes.size})" else if (overlayText.isNotBlank()) "Text ($overlayText)" else "Text"
+    val textToolbarLabel = if (multitrackState.textClips.isNotEmpty()) "Text (${multitrackState.textClips.size})" else if (keyframes.isNotEmpty()) "Text (♦${keyframes.size})" else if (overlayText.isNotBlank()) "Text ($overlayText)" else "Text"
     val captionsToolbarLabel = if (captions.isNotEmpty()) "Captions (${captions.size})" else "Auto Captions"
     val sketchToolbarLabel = if (videoSketches.isNotEmpty()) "Sketch (✏️${videoSketches.size})" else "Sketch ✏️"
     val toolsList = listOf(
@@ -1083,12 +1205,13 @@ fun VideoEditorScreen(
         VideoToolItem("speed", if (selectedSpeedCurve != "Standard") "Speed ($selectedSpeedCurve)" else if (selectedSpeed != 1.0f) "Speed (${selectedSpeed}x)" else "Speed", Icons.Default.Speed, ElectricBlue),
         VideoToolItem("adjust", if (adjBrightness != 0f || adjContrast != 0f || adjSaturation != 0f) "Adjust (✨)" else "Adjust", Icons.Default.Gradient, Color(0xFFFFAB00)),
         VideoToolItem("filter", if (selectedFilter != "Normal") "Filter ($selectedFilter)" else "Filter", Icons.Default.MovieFilter, DeepPurple),
-        VideoToolItem("effects", if (selectedCapCutFx != "None" || selectedClipAnimation != "None") "FX ($selectedCapCutFx)" else "CapCut FX", Icons.Default.AutoAwesome, RadiantPink),
+        VideoToolItem("effects", if (selectedCapCutFx != "None" || selectedClipAnimation != "None" || activeClipEffectsWindow.blurAmount > 0.5f) "FX ($selectedCapCutFx)" else "CapCut FX", Icons.Default.AutoAwesome, RadiantPink),
         VideoToolItem("ai_pro", if (isStabilizationEnabled || isHdEnhancementEnabled || isOpticalFlowEnabled) "AI Pro (✨)" else "AI Pro", Icons.Default.AutoAwesome, Color(0xFF00E5FF)),
         VideoToolItem("voice_fx", if (selectedVoiceEffect != "Normal") "Voice ($selectedVoiceEffect)" else "Voice FX", Icons.Default.VolumeUp, cyanAccent),
         VideoToolItem("bg_remover", if (bgRemoverConfig.enabled) "BG Remover (🟢)" else "BG Remover", Icons.Default.BlurLinear, Color(0xFF00E676)),
-        VideoToolItem("transitions", if (!selectedTransition.isNullOrBlank()) "Transitions ($selectedTransition)" else "Transitions", Icons.Default.Animation, purpleAccent),
+        VideoToolItem("transitions", if (clipSegments.any { it.transitionToNext?.isActive() == true || it.incomingTransition?.isActive() == true }) "Transitions (✓)" else "Transitions", Icons.Default.Animation, purpleAccent),
         VideoToolItem("text", textToolbarLabel, Icons.Default.TextFields, goldAccent),
+        VideoToolItem("overlay", if (multitrackState.overlayClips.isNotEmpty()) "PiP (${multitrackState.overlayClips.size})" else "Overlay / PiP", Icons.Default.Layers, cyanAccent),
         VideoToolItem("shayari", "Shayari", Icons.Default.FormatQuote, RadiantPink),
         VideoToolItem("sketch", sketchToolbarLabel, Icons.Default.Brush, RadiantPink),
         VideoToolItem("captions", captionsToolbarLabel, Icons.Default.ClosedCaption, cyanAccent),
@@ -1219,6 +1342,65 @@ fun VideoEditorScreen(
         return loaded ?: base
     }
 
+    fun persistColorGradingSidecarIfDense(
+        cfg: com.example.engine.ColorGradingConfig,
+        segId: String
+    ): com.example.engine.ColorGradingConfig {
+        if (!cfg.hasActiveGrading()) return cfg
+        val fileName = cfg.sidecarFileName.ifBlank {
+            com.example.engine.ColorGradingSidecarStore.buildFileName(editorProjectId, segId)
+        }
+        com.example.engine.ColorGradingSidecarStore.saveConfig(context, fileName, cfg)
+        return cfg.copy(sidecarFileName = fileName)
+    }
+
+    fun restoreColorGradingWithSidecar(raw: com.example.engine.ColorGradingConfig?): com.example.engine.ColorGradingConfig {
+        val base = raw ?: return com.example.engine.ColorGradingConfig()
+        if (base.hasActiveGrading() && base.sidecarFileName.isBlank()) return base
+        val loaded = com.example.engine.ColorGradingSidecarStore.loadConfig(context, base.sidecarFileName)
+        return loaded ?: base
+    }
+
+    fun buildActiveClipEffectsSnapshot(): com.example.domain.model.ClipEffectsConfig {
+        return com.example.domain.model.ClipEffectsConfig(
+            brightness = adjBrightness,
+            contrast = adjContrast,
+            saturation = adjSaturation,
+            warmth = adjWarmth,
+            tint = adjTint,
+            highlights = adjHighlights,
+            shadows = adjShadows,
+            sharpen = adjSharpen,
+            fade = adjFade,
+            vignette = adjVignette,
+            grain = adjGrain,
+            blurAmount = activeClipEffectsWindow.blurAmount,
+            capCutFx = selectedCapCutFx,
+            clipAnimation = selectedClipAnimation,
+            effectStartOffsetMs = activeClipEffectsWindow.effectStartOffsetMs,
+            effectEndOffsetMs = activeClipEffectsWindow.effectEndOffsetMs,
+            enabled = activeClipEffectsWindow.enabled
+        )
+    }
+
+    fun applyClipEffectsSnapshot(effects: com.example.domain.model.ClipEffectsConfig?) {
+        val fx = effects ?: com.example.domain.model.ClipEffectsConfig()
+        adjBrightness = fx.brightness
+        adjContrast = fx.contrast
+        adjSaturation = fx.saturation
+        adjWarmth = fx.warmth
+        adjTint = fx.tint
+        adjHighlights = fx.highlights
+        adjShadows = fx.shadows
+        adjSharpen = fx.sharpen
+        adjFade = fx.fade
+        adjVignette = fx.vignette
+        adjGrain = fx.grain
+        selectedCapCutFx = fx.capCutFx.ifBlank { "None" }
+        selectedClipAnimation = fx.clipAnimation.ifBlank { "None" }
+        activeClipEffectsWindow = fx
+    }
+
     fun syncActiveClipSegmentProperties() {
         val idx = clipSegments.indexOfFirst { it.id == activeClipSegmentId }
         if (idx >= 0) {
@@ -1233,7 +1415,9 @@ fun VideoEditorScreen(
                 motionTracking = activeMotionTracking,
                 objectRemoval = activeObjectRemoval,
                 smartCut = activeSmartCut,
-                audioStudio = activeAudioStudio
+                audioStudio = activeAudioStudio,
+                colorGrading = activeColorGrading,
+                clipEffects = buildActiveClipEffectsSnapshot()
             )
         }
     }
@@ -1256,6 +1440,12 @@ fun VideoEditorScreen(
         activeObjectRemoval = restoreObjectRemovalWithSidecar(segment.objectRemoval)
         activeSmartCut = restoreSmartCutWithSidecar(segment.smartCut)
         activeAudioStudio = restoreAudioStudioWithSidecar(segment.audioStudio)
+        activeColorGrading = restoreColorGradingWithSidecar(segment.colorGrading)
+        applyClipEffectsSnapshot(segment.clipEffects)
+        val segIdx = clipSegments.indexOfFirst { it.id == segment.id }
+        if (segIdx >= 0 && clipSegments.size > 1) {
+            selectedTransitionJunctionIndex = segIdx.coerceIn(0, clipSegments.lastIndex - 1)
+        }
         applySegmentToPlayer(segment.startMs.coerceAtLeast(0L), com.example.engine.SpeedCurveMath.sampleSpeedAt(restoredCurve, 0f))
     }
 
@@ -1326,7 +1516,9 @@ fun VideoEditorScreen(
             activeMotionTracking = activeMotionTracking,
             activeObjectRemoval = activeObjectRemoval,
             activeSmartCut = activeSmartCut,
-            activeAudioStudio = activeAudioStudio
+            activeAudioStudio = activeAudioStudio,
+            activeColorGrading = activeColorGrading,
+            multitrackState = multitrackState
         )
     }
 
@@ -1400,6 +1592,14 @@ fun VideoEditorScreen(
         activeObjectRemoval = restoreObjectRemovalWithSidecar(state.activeObjectRemoval)
         activeSmartCut = restoreSmartCutWithSidecar(state.activeSmartCut)
         activeAudioStudio = restoreAudioStudioWithSidecar(state.activeAudioStudio)
+        activeColorGrading = restoreColorGradingWithSidecar(state.activeColorGrading)
+        multitrackState = state.multitrackState
+        val activeSegEffects = clipSegments.firstOrNull { it.id == activeClipSegmentId }?.clipEffects
+        if (activeSegEffects != null) {
+            applyClipEffectsSnapshot(activeSegEffects)
+        } else {
+            activeClipEffectsWindow = buildActiveClipEffectsSnapshot()
+        }
     }
 
     fun pushStateSnapshot() {
@@ -1449,22 +1649,83 @@ fun VideoEditorScreen(
         }
     }
 
-    // Audio Picker Launcher (OpenDocument for persistable project media access)
+    // Audio Picker Launcher (OpenDocument for persistable project media access across A2 Music / A3 VO / A4 SFX)
     val audioPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
+        val requestedType = pendingAudioAddTrackType
+        pendingAudioAddTrackType = null
         if (uri != null) {
             coroutineScope.launch {
                 val persistResult = MediaUriManager.persistOrCopyMediaUri(context, uri, "audio")
+                if (!persistResult.isPersisted) {
+                    Toast.makeText(
+                        context,
+                        persistResult.warningMessage ?: "Could not save persistent access to this audio file.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    return@launch
+                }
                 val effectiveUri = persistResult.effectiveUri
                 val meta = MediaUriManager.probeMediaMetadata(context, effectiveUri)
                 val resolvedTitle = meta.displayName?.takeIf { it.isNotBlank() }
                     ?: getFileNameFromUri(context, effectiveUri)
+                val probedDurMs = meta.durationMs.takeIf { it > 0L }
+                    ?: videoDurationMs.coerceIn(1000L, 30_000L)
+                val timelinePosMs = com.example.engine.MultitrackTimelineEngine.sourceToTimelineMs(
+                    clipSegments.toList(),
+                    activeClipSegmentId,
+                    currentPlayheadMs
+                ).coerceAtLeast(0L)
+
+                val targetTrackType = requestedType ?: com.example.engine.AudioTrackType.BACKGROUND_MUSIC
+                val trackIdForTimeline = com.example.engine.AudioTimelineCoordinator.trackIdFor(targetTrackType)
+                val newClip = com.example.engine.AudioClipItem(
+                    title = resolvedTitle,
+                    uri = effectiveUri.toString(),
+                    sourceStartMs = 0L,
+                    sourceEndMs = probedDurMs,
+                    timelineStartMs = if (requestedType == null && targetTrackType == com.example.engine.AudioTrackType.BACKGROUND_MUSIC) 0L else timelinePosMs
+                )
+
                 pushStateSnapshot()
-                musicUri = effectiveUri
-                musicTitle = resolvedTitle
-                val msg = persistResult.warningMessage?.let { "Added: $musicTitle ($it)" }
-                    ?: "Added: $musicTitle"
+                if (targetTrackType == com.example.engine.AudioTrackType.BACKGROUND_MUSIC) {
+                    musicUri = effectiveUri
+                    musicTitle = resolvedTitle
+                }
+
+                val ensuredConfig = com.example.engine.AudioTimelineCoordinator.ensureOriginalVideoTrack(
+                    activeAudioStudio,
+                    videoDurationMs.coerceAtLeast(1000L)
+                )
+                val existingIdx = ensuredConfig.tracks.indexOfFirst { it.type == targetTrackType }
+                val updatedTracks = if (existingIdx >= 0) {
+                    ensuredConfig.tracks.mapIndexed { idx, trk ->
+                        if (idx != existingIdx) trk
+                        else trk.copy(clips = trk.clips + newClip)
+                    }
+                } else {
+                    val trkName = when (targetTrackType) {
+                        com.example.engine.AudioTrackType.BACKGROUND_MUSIC -> "A2 Music"
+                        com.example.engine.AudioTrackType.VOICEOVER -> "A3 Voiceover"
+                        com.example.engine.AudioTrackType.SOUND_EFFECT -> "A4 SFX"
+                        else -> "A1 Video Audio"
+                    }
+                    ensuredConfig.tracks + com.example.engine.AudioTrackItem(
+                        name = trkName,
+                        type = targetTrackType,
+                        clips = listOf(newClip)
+                    )
+                }
+                activeAudioStudio = ensuredConfig.copy(tracks = updatedTracks)
+                multitrackState = multitrackState.copy(
+                    selectedTrackId = trackIdForTimeline,
+                    selectedItemId = newClip.id
+                )
+                syncActiveClipSegmentProperties()
+
+                val msg = persistResult.warningMessage?.let { "Added $resolvedTitle ($it)" }
+                    ?: "Added $resolvedTitle (${com.example.engine.formatAudioTimeMs(probedDurMs)})"
                 Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
             }
         }
@@ -1477,6 +1738,14 @@ fun VideoEditorScreen(
         if (uri != null) {
             coroutineScope.launch {
                 val persistResult = MediaUriManager.persistOrCopyMediaUri(context, uri, "images")
+                if (!persistResult.isPersisted) {
+                    Toast.makeText(
+                        context,
+                        persistResult.warningMessage ?: "Could not save persistent access to this background image.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    return@launch
+                }
                 pushStateSnapshot()
                 bgRemoverConfig = bgRemoverConfig.copy(
                     replaceBgUri = persistResult.effectiveUri,
@@ -1496,10 +1765,102 @@ fun VideoEditorScreen(
         if (uri != null) {
             coroutineScope.launch {
                 val persistResult = MediaUriManager.persistOrCopyMediaUri(context, uri, "images")
+                if (!persistResult.isPersisted) {
+                    Toast.makeText(
+                        context,
+                        persistResult.warningMessage ?: "Could not save persistent access to this image overlay.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    return@launch
+                }
                 pushStateSnapshot()
                 pipOverlayUri = persistResult.effectiveUri
-                val msg = persistResult.warningMessage ?: "Image overlay added to video"
+                val timelinePos = com.example.engine.MultitrackTimelineEngine.sourceToTimelineMs(
+                    clipSegments.toList(), activeClipSegmentId, currentPlayheadMs
+                ).coerceAtLeast(0L)
+                val v2Clip = com.example.engine.TimelineOverlayClip(
+                    label = "Img ${multitrackState.overlayClips.size + 1}",
+                    uri = persistResult.effectiveUri.toString(),
+                    isVideo = false,
+                    timelineStartMs = timelinePos,
+                    durationMs = 3000L.coerceAtMost(videoDurationMs.coerceAtLeast(1000L)),
+                    anchorX = 0.78f,
+                    anchorY = 0.78f,
+                    cornerPreset = "Bottom-Right",
+                    zOrder = multitrackState.overlayClips.size
+                )
+                multitrackState = multitrackState.copy(
+                    overlayClips = multitrackState.overlayClips + v2Clip,
+                    selectedTrackId = com.example.engine.TimelineTrackIds.V2_OVERLAY,
+                    selectedItemId = v2Clip.id
+                )
+                selectedOverlayClipId = v2Clip.id
+                activeTool = "overlay"
+                val msg = persistResult.warningMessage ?: "Image overlay added to V2 track"
                 Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    // Real Video PiP Picker Launcher (OpenDocument -> Video V2 Overlay with synced hardware/fallback decoder)
+    val pipVideoPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            coroutineScope.launch {
+                val persistResult = MediaUriManager.persistOrCopyMediaUri(context, uri, "video")
+                if (!persistResult.isPersisted) {
+                    Toast.makeText(
+                        context,
+                        persistResult.warningMessage ?: "Could not save persistent access to this Video PiP.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    return@launch
+                }
+                val effectiveUri = persistResult.effectiveUri
+                val meta = MediaUriManager.probeMediaMetadata(context, effectiveUri)
+                val resolvedLabel = meta.displayName?.takeIf { it.isNotBlank() }?.substringBeforeLast(".")
+                    ?: "PiP ${multitrackState.overlayClips.size + 1}"
+                val probedDurMs = meta.durationMs.takeIf { it > 0L } ?: 5000L
+                val maxDur = videoDurationMs.coerceAtLeast(probedDurMs).coerceAtLeast(1000L)
+                val timelinePos = com.example.engine.MultitrackTimelineEngine.sourceToTimelineMs(
+                    clipSegments.toList(), activeClipSegmentId, currentPlayheadMs
+                ).coerceAtLeast(0L)
+                val clipDur = probedDurMs.coerceAtMost((maxDur - timelinePos).coerceAtLeast(1000L))
+
+                pushStateSnapshot()
+                val v2VideoClip = com.example.engine.TimelineOverlayClip(
+                    label = resolvedLabel,
+                    uri = effectiveUri.toString(),
+                    isVideo = true,
+                    timelineStartMs = timelinePos,
+                    sourceStartMs = 0L,
+                    sourceEndMs = clipDur,
+                    durationMs = clipDur,
+                    anchorX = 0.78f,
+                    anchorY = 0.78f,
+                    scale = 0.34f,
+                    cornerPreset = "Bottom-Right",
+                    zOrder = multitrackState.overlayClips.size,
+                    volumePercent = 80f,
+                    isMuted = false
+                )
+                val nextOverlays = multitrackState.overlayClips + v2VideoClip
+                multitrackState = multitrackState.copy(
+                    overlayClips = nextOverlays,
+                    selectedTrackId = com.example.engine.TimelineTrackIds.V2_OVERLAY,
+                    selectedItemId = v2VideoClip.id
+                )
+                selectedOverlayClipId = v2VideoClip.id
+                activeTool = "overlay"
+                val warningSuffix = if (com.example.engine.Stage6PipEngine.exceedsRecommendedVideoPipDecoders(nextOverlays)) {
+                    " (>2 Video PiPs active; hardware decoder limit warning shown)"
+                } else ""
+                Toast.makeText(
+                    context,
+                    (persistResult.warningMessage ?: "Video PiP added to V2 track") + warningSuffix,
+                    Toast.LENGTH_LONG
+                ).show()
             }
         }
     }
@@ -1510,6 +1871,42 @@ fun VideoEditorScreen(
         val effectiveStartMs = (startTimeSec * 1000L).toLong().coerceAtLeast(0L)
         val effectiveEndMs = (endTimeSec * 1000L).toLong().coerceAtLeast(effectiveStartMs + 500L)
         val playheadMs = (playheadSec * 1000L).toLong()
+
+        // If an audio clip on A2/A3/A4 is explicitly selected, split that audio clip at playhead.
+        if (multitrackState.selectedTrackId in listOf(
+                com.example.engine.TimelineTrackIds.A2_MUSIC,
+                com.example.engine.TimelineTrackIds.A3_VOICEOVER,
+                com.example.engine.TimelineTrackIds.A4_SFX
+            ) && multitrackState.selectedItemId.isNotBlank()
+        ) {
+            val targetId = multitrackState.selectedItemId
+            val timelinePos = com.example.engine.MultitrackTimelineEngine.sourceToTimelineMs(
+                clipSegments.toList(), activeClipSegmentId, playheadMs
+            )
+            var didSplitAudio = false
+            val updatedTracks = activeAudioStudio.tracks.map { track ->
+                val idx = track.clips.indexOfFirst { it.id == targetId }
+                if (idx < 0) track
+                else {
+                    val splitPair = com.example.engine.MultitrackTimelineEngine.splitAudioClipAtMs(track.clips[idx], timelinePos)
+                    if (splitPair == null) track
+                    else {
+                        didSplitAudio = true
+                        val nextClips = track.clips.toMutableList()
+                        nextClips[idx] = splitPair.first
+                        nextClips.add(idx + 1, splitPair.second)
+                        track.copy(clips = nextClips)
+                    }
+                }
+            }
+            if (didSplitAudio) {
+                pushStateSnapshot()
+                activeAudioStudio = activeAudioStudio.copy(tracks = updatedTracks)
+                syncActiveClipSegmentProperties()
+                Toast.makeText(context, "Audio clip split at ${formatSeconds(timelinePos / 1000f)}", Toast.LENGTH_SHORT).show()
+                return
+            }
+        }
 
         val baseList = if (clipSegments.isEmpty()) {
             listOf(
@@ -1525,7 +1922,10 @@ fun VideoEditorScreen(
                     isReversed = reverseRequested,
                     speedCurve = activeSpeedCurve,
                     motionTracking = activeMotionTracking,
-                    objectRemoval = activeObjectRemoval
+                    objectRemoval = activeObjectRemoval,
+                    smartCut = activeSmartCut,
+                    audioStudio = activeAudioStudio,
+                    colorGrading = activeColorGrading
                 )
             )
         } else {
@@ -1533,39 +1933,26 @@ fun VideoEditorScreen(
             clipSegments.toList()
         }
 
-        val targetIndex = baseList.indexOfFirst { playheadMs > it.startMs + 250L && playheadMs < it.endMs - 250L }
-        if (targetIndex < 0) {
+        val splitResult = com.example.engine.MultitrackTimelineEngine.splitSegmentAtSourceMs(
+            segments = baseList,
+            splitSourceMs = playheadMs,
+            newSegmentId = "clip_${System.currentTimeMillis().toString().takeLast(6)}"
+        )
+        if (splitResult == null) {
             Toast.makeText(context, "Move playhead inside a clip range to split", Toast.LENGTH_SHORT).show()
             return
         }
 
         pushStateSnapshot()
-        val targetSeg = baseList[targetIndex]
-        val leftSeg = targetSeg.copy(
-            endMs = playheadMs,
-            label = "Clip ${targetIndex + 1}"
-        )
-        val rightId = "clip_${System.currentTimeMillis().toString().takeLast(5)}"
-        val rightSeg = com.example.domain.model.ProjectCutItem(
-            id = rightId,
-            startMs = playheadMs,
-            endMs = targetSeg.endMs,
-            label = "Clip ${targetIndex + 2}",
-            filterName = targetSeg.filterName,
-            filterIntensity = targetSeg.filterIntensity,
-            speed = targetSeg.speed,
-            perFilterIntensities = targetSeg.perFilterIntensities,
-            isReversed = targetSeg.isReversed,
-            speedCurve = targetSeg.speedCurve
-        )
-        val updated = baseList.toMutableList()
-        updated[targetIndex] = leftSeg
-        updated.add(targetIndex + 1, rightSeg)
-        val relabeled = updated.mapIndexed { i, item -> item.copy(label = "Clip ${i + 1}") }
+        val (relabeled, rightId) = splitResult
         clipSegments.clear()
         clipSegments.addAll(relabeled)
         activeClipSegmentId = rightId
-        Toast.makeText(context, "Split into ${clipSegments.size} segments at ${formatSeconds(playheadSec)} ✂️", Toast.LENGTH_SHORT).show()
+        multitrackState = multitrackState.copy(
+            selectedTrackId = com.example.engine.TimelineTrackIds.V1_MAIN,
+            selectedItemId = rightId
+        )
+        Toast.makeText(context, "Split into ${clipSegments.size} segments at ${formatSeconds(playheadSec)}", Toast.LENGTH_SHORT).show()
     }
 
     fun captureFreezeFrameAtPlayhead() {
@@ -1630,7 +2017,21 @@ fun VideoEditorScreen(
         val dataSourceFactory = DefaultDataSource.Factory(context, httpDataSourceFactory)
         val mediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory)
 
-        ExoPlayer.Builder(context)
+        val v1RenderersFactory = object : androidx.media3.exoplayer.DefaultRenderersFactory(context) {
+            override fun buildAudioSink(
+                ctx: Context,
+                enableFloatOutput: Boolean,
+                enableAudioTrackPlaybackParams: Boolean
+            ): androidx.media3.exoplayer.audio.AudioSink {
+                return androidx.media3.exoplayer.audio.DefaultAudioSink.Builder(ctx)
+                    .setEnableFloatOutput(enableFloatOutput)
+                    .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
+                    .setAudioProcessors(arrayOf(v1LiveDspProcessor))
+                    .build()
+            }
+        }
+
+        ExoPlayer.Builder(context, v1RenderersFactory)
             .setMediaSourceFactory(mediaSourceFactory)
             .build().apply {
                 addListener(object : Player.Listener {
@@ -1673,7 +2074,7 @@ fun VideoEditorScreen(
         exoPlayer.seekTo(startMs.coerceAtLeast(0L))
     }
 
-    // Media3 ExoPlayer Instance for Music Preview
+    // Media3 ExoPlayer Instance for Legacy Standalone Music Preview (only when A2 AudioStudio clips don't replace it)
     val musicPlayer = remember(context, musicUri) {
         if (musicUri != null) {
             val httpDataSourceFactory = DefaultHttpDataSource.Factory()
@@ -1681,8 +2082,21 @@ fun VideoEditorScreen(
                 .setAllowCrossProtocolRedirects(true)
             val dataSourceFactory = DefaultDataSource.Factory(context, httpDataSourceFactory)
             val mediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory)
+            val musicRenderersFactory = object : androidx.media3.exoplayer.DefaultRenderersFactory(context) {
+                override fun buildAudioSink(
+                    ctx: Context,
+                    enableFloatOutput: Boolean,
+                    enableAudioTrackPlaybackParams: Boolean
+                ): androidx.media3.exoplayer.audio.AudioSink {
+                    return androidx.media3.exoplayer.audio.DefaultAudioSink.Builder(ctx)
+                        .setEnableFloatOutput(enableFloatOutput)
+                        .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
+                        .setAudioProcessors(arrayOf(musicLiveDspProcessor))
+                        .build()
+                }
+            }
 
-            ExoPlayer.Builder(context)
+            ExoPlayer.Builder(context, musicRenderersFactory)
                 .setMediaSourceFactory(mediaSourceFactory)
                 .build().apply {
                     addListener(object : Player.Listener {
@@ -1700,20 +2114,169 @@ fun VideoEditorScreen(
         }
     }
 
-    // Sync volume changes
-    LaunchedEffect(videoVolume) {
-        exoPlayer.volume = (videoVolume / 100f).coerceIn(0f, 2f)
+    // Live Preview Pool for A2/A3/A4 Audio Studio Clips with persistent URIs (synchronized with timeline playhead)
+    val previewAudioClipEntries = remember(activeAudioStudio.tracks) {
+        activeAudioStudio.tracks
+            .filter { it.type != com.example.engine.AudioTrackType.ORIGINAL_VIDEO }
+            .flatMap { track ->
+                track.clips.filter { it.uri.isNotBlank() && it.durationMs > 0L }.map { track to it }
+            }
+    }
+    val previewClipSignature = remember(previewAudioClipEntries) {
+        previewAudioClipEntries.joinToString("|") { "${it.second.id}:${it.second.uri}" }
+    }
+    val previewClipPlayers = remember(context, previewClipSignature) {
+        val map = LinkedHashMap<String, Pair<ExoPlayer, com.example.engine.SerpDspAudioProcessor>>()
+        previewAudioClipEntries.forEach { (_, clip) ->
+            val proc = com.example.engine.SerpDspAudioProcessor(alwaysActiveInGraph = true)
+            val rf = object : androidx.media3.exoplayer.DefaultRenderersFactory(context) {
+                override fun buildAudioSink(
+                    ctx: Context,
+                    enableFloatOutput: Boolean,
+                    enableAudioTrackPlaybackParams: Boolean
+                ): androidx.media3.exoplayer.audio.AudioSink {
+                    return androidx.media3.exoplayer.audio.DefaultAudioSink.Builder(ctx)
+                        .setEnableFloatOutput(enableFloatOutput)
+                        .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
+                        .setAudioProcessors(arrayOf(proc))
+                        .build()
+                }
+            }
+            val p = ExoPlayer.Builder(context, rf).build().apply {
+                setMediaItem(MediaItem.fromUri(Uri.parse(clip.uri)))
+                prepare()
+                playWhenReady = false
+            }
+            map[clip.id] = p to proc
+        }
+        map
+    }
+    DisposableEffect(previewClipPlayers) {
+        onDispose {
+            previewClipPlayers.values.forEach { (player, _) -> runCatching { player.release() } }
+        }
     }
 
-    LaunchedEffect(musicVolume) {
-        musicPlayer?.volume = (musicVolume / 100f).coerceIn(0f, 2f)
+    // Keep Live DSP Configs synchronized between Video Editor & Audio Studio Preview
+    LaunchedEffect(
+        activeAudioStudio, multitrackState.trackSettings,
+        videoVolume, musicVolume, audioFadeInSec, audioFadeOutSec,
+        videoDurationMs, currentPlayheadMs, isPlayerPlaying
+    ) {
+        val a1Audible = com.example.engine.AudioTimelineCoordinator.isA1VideoAudioAudible(activeAudioStudio, multitrackState)
+        val masterMult = (activeAudioStudio.masterVolume / 100f).coerceIn(0f, 2f)
+        val a1EffGain = if (!a1Audible) 0f else (
+            videoVolume * (com.example.engine.AudioTimelineCoordinator.effectiveA1TrackGain(activeAudioStudio) / 100f) * masterMult
+        ).coerceIn(0f, 250f)
+
+        exoPlayer.volume = if (a1Audible) 1f else 0f
+        v1LiveDspProcessor.runtimeConfig = com.example.engine.SerpDspRuntimeConfig(
+            gainPercent = a1EffGain,
+            panBalance = com.example.engine.AudioTimelineCoordinator.effectiveA1Pan(activeAudioStudio),
+            fadeInSec = audioFadeInSec.coerceAtLeast(activeAudioStudio.effects.fadeInSec),
+            fadeOutSec = audioFadeOutSec.coerceAtLeast(activeAudioStudio.effects.fadeOutSec),
+            totalDurationMs = videoDurationMs.coerceAtLeast(1000L),
+            eqConfig = activeAudioStudio.eq,
+            nrConfig = activeAudioStudio.noiseReduction,
+            effectsConfig = activeAudioStudio.effects,
+            duckingConfig = activeAudioStudio.ducking,
+            limiterEnabled = activeAudioStudio.masterLimiterEnabled,
+            forceStereoOutput = true
+        )
+
+        val anySolo = com.example.engine.AudioTimelineCoordinator.isAnySoloActive(activeAudioStudio)
+        val hasExplicitA2Clips = activeAudioStudio.tracks.any {
+            it.type == com.example.engine.AudioTrackType.BACKGROUND_MUSIC && it.clips.any { c -> c.uri.isNotBlank() }
+        }
+        val a2TrackMuted = multitrackState.isTrackMuted(com.example.engine.TimelineTrackIds.A2_MUSIC)
+        val standaloneMusicAudible = !hasExplicitA2Clips && musicUri != null && !a2TrackMuted && !anySolo
+        val duckMult = com.example.engine.AudioTimelineCoordinator.liveDuckingMultiplierAtMs(
+            playheadMs = currentPlayheadMs,
+            audioStudio = activeAudioStudio
+        )
+        musicPlayer?.volume = if (standaloneMusicAudible) 1f else 0f
+        musicLiveDspProcessor.runtimeConfig = com.example.engine.SerpDspRuntimeConfig(
+            gainPercent = if (!standaloneMusicAudible) 0f else (musicVolume * masterMult * duckMult).coerceIn(0f, 250f),
+            panBalance = 0f,
+            fadeInSec = audioFadeInSec.coerceAtLeast(activeAudioStudio.effects.fadeInSec),
+            fadeOutSec = audioFadeOutSec.coerceAtLeast(activeAudioStudio.effects.fadeOutSec),
+            totalDurationMs = videoDurationMs.coerceAtLeast(1000L),
+            eqConfig = activeAudioStudio.eq,
+            nrConfig = activeAudioStudio.noiseReduction,
+            effectsConfig = activeAudioStudio.effects,
+            duckingConfig = activeAudioStudio.ducking,
+            limiterEnabled = activeAudioStudio.masterLimiterEnabled,
+            forceStereoOutput = true
+        )
+        if (!standaloneMusicAudible && musicPlayer?.isPlaying == true) {
+            musicPlayer.pause()
+        }
+
+        // Sync every A2/A3/A4 audio clip player to timelinePlayheadMs
+        val timelineNowMs = com.example.engine.MultitrackTimelineEngine.sourceToTimelineMs(
+            clipSegments.toList(), activeClipSegmentId, currentPlayheadMs
+        )
+        activeAudioStudio.tracks.forEach { track ->
+            if (track.type == com.example.engine.AudioTrackType.ORIGINAL_VIDEO) return@forEach
+            val trackAudible = com.example.engine.AudioTimelineCoordinator.isTrackAudible(track, multitrackState, anySolo)
+            track.clips.forEach { clip ->
+                val pair = previewClipPlayers[clip.id] ?: return@forEach
+                val (cPlayer, cProc) = pair
+                val clipAudible = trackAudible && !clip.isMuted
+                val isMusicDucked = track.type == com.example.engine.AudioTrackType.BACKGROUND_MUSIC
+                val effectiveClipGain = if (!clipAudible) 0f else (
+                    clip.volumePercent * (track.trackGain / 100f) * masterMult *
+                        (if (isMusicDucked) duckMult else 1f)
+                ).coerceIn(0f, 250f)
+
+                cProc.runtimeConfig = com.example.engine.SerpDspRuntimeConfig(
+                    gainPercent = effectiveClipGain,
+                    panBalance = (clip.panBalance + track.panBalance).coerceIn(-1f, 1f),
+                    fadeInSec = clip.fadeInSec.coerceAtLeast(activeAudioStudio.effects.fadeInSec),
+                    fadeOutSec = clip.fadeOutSec.coerceAtLeast(activeAudioStudio.effects.fadeOutSec),
+                    totalDurationMs = clip.durationMs,
+                    keyframes = clip.keyframes,
+                    eqConfig = activeAudioStudio.eq,
+                    nrConfig = activeAudioStudio.noiseReduction,
+                    effectsConfig = activeAudioStudio.effects,
+                    duckingConfig = activeAudioStudio.ducking,
+                    limiterEnabled = activeAudioStudio.masterLimiterEnabled,
+                    forceStereoOutput = true
+                )
+                cPlayer.volume = if (clipAudible) 1f else 0f
+
+                val inRange = timelineNowMs in clip.timelineStartMs..(clip.timelineStartMs + clip.durationMs)
+                if (isPlayerPlaying && inRange && clipAudible) {
+                    val expectedSourceMs = clip.sourceStartMs + (timelineNowMs - clip.timelineStartMs)
+                    if (kotlin.math.abs(cPlayer.currentPosition - expectedSourceMs) > 220L) {
+                        cPlayer.seekTo(expectedSourceMs)
+                        cProc.syncPlaybackPositionMs(timelineNowMs - clip.timelineStartMs)
+                    }
+                    if (!cPlayer.isPlaying) cPlayer.play()
+                } else {
+                    if (cPlayer.isPlaying) cPlayer.pause()
+                    if (inRange) {
+                        val expectedSourceMs = clip.sourceStartMs + (timelineNowMs - clip.timelineStartMs)
+                        if (kotlin.math.abs(cPlayer.currentPosition - expectedSourceMs) > 220L) {
+                            cPlayer.seekTo(expectedSourceMs)
+                            cProc.syncPlaybackPositionMs(timelineNowMs - clip.timelineStartMs)
+                        }
+                    }
+                }
+            }
+        }
     }
 
-    // Sync Music Player with Video Player Playback
-    DisposableEffect(exoPlayer, musicPlayer) {
+    // Sync Standalone Music Player with Video Player Playback (when not replaced by explicit A2 clips)
+    DisposableEffect(exoPlayer, musicPlayer, activeAudioStudio.tracks, multitrackState.trackSettings) {
         val listener = object : Player.Listener {
             override fun onIsPlayingChanged(isPlaying: Boolean) {
-                if (isPlaying) {
+                val hasExplicitA2 = activeAudioStudio.tracks.any {
+                    it.type == com.example.engine.AudioTrackType.BACKGROUND_MUSIC && it.clips.any { c -> c.uri.isNotBlank() }
+                }
+                val anySolo = com.example.engine.AudioTimelineCoordinator.isAnySoloActive(activeAudioStudio)
+                val a2Muted = multitrackState.isTrackMuted(com.example.engine.TimelineTrackIds.A2_MUSIC)
+                if (isPlaying && !hasExplicitA2 && !a2Muted && !anySolo) {
                     musicPlayer?.play()
                 } else {
                     musicPlayer?.pause()
@@ -1726,6 +2289,8 @@ fun VideoEditorScreen(
                 reason: Int
             ) {
                 musicPlayer?.seekTo(newPosition.positionMs)
+                v1LiveDspProcessor.syncPlaybackPositionMs(newPosition.positionMs)
+                musicLiveDspProcessor.syncPlaybackPositionMs(newPosition.positionMs)
             }
         }
         exoPlayer.addListener(listener)
@@ -1771,7 +2336,9 @@ fun VideoEditorScreen(
                     motionTracking = persistTrackingSidecarIfDense(activeMotionTracking, activeClipSegmentId.ifBlank { "c1" }),
                     objectRemoval = persistObjectRemovalSidecarIfDense(activeObjectRemoval, activeClipSegmentId.ifBlank { "c1" }),
                     smartCut = persistSmartCutSidecarIfDense(activeSmartCut, activeClipSegmentId.ifBlank { "c1" }),
-                    audioStudio = persistAudioStudioSidecarIfDense(activeAudioStudio, activeClipSegmentId.ifBlank { "c1" })
+                    audioStudio = persistAudioStudioSidecarIfDense(activeAudioStudio, activeClipSegmentId.ifBlank { "c1" }),
+                    colorGrading = persistColorGradingSidecarIfDense(activeColorGrading, activeClipSegmentId.ifBlank { "c1" }),
+                    clipEffects = buildActiveClipEffectsSnapshot()
                 )
             )
         }
@@ -1811,7 +2378,9 @@ fun VideoEditorScreen(
                 grain = adjGrain,
                 perFilterIntensities = perFilterIntensities
             ),
-            text = if (overlayText.isNotBlank()) {
+            text = if (multitrackState.textClips.isNotEmpty()) {
+                multitrackState.textClips
+            } else if (overlayText.isNotBlank()) {
                 listOf(
                     com.example.domain.model.ProjectTextOverlay(
                         id = "t1",
@@ -1866,7 +2435,9 @@ fun VideoEditorScreen(
             motionTracking = persistTrackingSidecarIfDense(activeMotionTracking, activeClipSegmentId.ifBlank { "c1" }),
             objectRemoval = persistObjectRemovalSidecarIfDense(activeObjectRemoval, activeClipSegmentId.ifBlank { "c1" }),
             smartCut = persistSmartCutSidecarIfDense(activeSmartCut, activeClipSegmentId.ifBlank { "c1" }),
-            audioStudio = persistAudioStudioSidecarIfDense(activeAudioStudio, activeClipSegmentId.ifBlank { "c1" })
+            audioStudio = persistAudioStudioSidecarIfDense(activeAudioStudio, activeClipSegmentId.ifBlank { "c1" }),
+            colorGrading = persistColorGradingSidecarIfDense(activeColorGrading, activeClipSegmentId.ifBlank { "c1" }),
+            multitrackState = multitrackState
         )
     }
 
@@ -1958,7 +2529,9 @@ fun VideoEditorScreen(
                     }
                 )
             ),
-            audioStudioJson = gson.toJson(activeAudioStudio)
+            audioStudioJson = gson.toJson(activeAudioStudio),
+            colorGradingJson = gson.toJson(activeColorGrading),
+            multitrackStateJson = gson.toJson(multitrackState)
         )
     }
 
@@ -2016,6 +2589,23 @@ fun VideoEditorScreen(
         } else {
             overlayText = ""
         }
+        val baseMt = proj.multitrackState ?: com.example.engine.MultitrackTimelineState(
+            textClips = proj.text
+        )
+        val migratedOverlays = com.example.engine.Stage6PipEngine.migrateLegacyPipIfNeeded(
+            legacyPipUri = proj.pipOverlayUri,
+            overlayClips = baseMt.overlayClips,
+            defaultDurationMs = proj.videoDurationMs.coerceAtLeast(3000L)
+        )
+        multitrackState = baseMt.copy(
+            textClips = if (baseMt.textClips.isNotEmpty()) baseMt.textClips else proj.text,
+            overlayClips = migratedOverlays
+        )
+        selectedTextLayerId = multitrackState.textClips.firstOrNull()?.id.orEmpty()
+        selectedOverlayClipId = multitrackState.overlayClips.firstOrNull()?.id.orEmpty()
+        proj.cuts.firstOrNull()?.clipEffects?.let { firstFx ->
+            applyClipEffectsSnapshot(firstFx)
+        }
         pipOverlayUri = if (proj.pipOverlayUri.isNotBlank()) runCatching { Uri.parse(proj.pipOverlayUri) }.getOrNull() else null
         freezeFrameUri = if (proj.freezeFrameUri.isNotBlank()) runCatching { Uri.parse(proj.freezeFrameUri) }.getOrNull() else null
         freezeFrameAtMs = proj.freezeFrameAtMs
@@ -2062,6 +2652,13 @@ fun VideoEditorScreen(
                 proj.cuts.first().audioStudio
             } else {
                 proj.audioStudio
+            }
+        )
+        activeColorGrading = restoreColorGradingWithSidecar(
+            if (proj.cuts.isNotEmpty() && proj.cuts.first().colorGrading != null) {
+                proj.cuts.first().colorGrading
+            } else {
+                proj.colorGrading
             }
         )
         keyframes.clear()
@@ -2220,6 +2817,30 @@ fun VideoEditorScreen(
                 activeAudioStudio = restoreAudioStudioWithSidecar(restoredAud)
             }
         }
+        if (state.colorGradingJson.isNotBlank()) {
+            runCatching {
+                gson.fromJson(state.colorGradingJson, com.example.engine.ColorGradingConfig::class.java)
+            }.getOrNull()?.let { restoredGrade ->
+                activeColorGrading = restoreColorGradingWithSidecar(restoredGrade)
+            }
+        }
+        if (state.multitrackStateJson.isNotBlank()) {
+            runCatching {
+                gson.fromJson(state.multitrackStateJson, com.example.engine.MultitrackTimelineState::class.java)
+            }.getOrNull()?.let { restoredMt ->
+                val migratedOverlays = com.example.engine.Stage6PipEngine.migrateLegacyPipIfNeeded(
+                    legacyPipUri = state.pipOverlayUri,
+                    overlayClips = restoredMt.overlayClips,
+                    defaultDurationMs = proj.videoDurationMs.coerceAtLeast(3000L)
+                )
+                multitrackState = restoredMt.copy(overlayClips = migratedOverlays)
+                selectedTextLayerId = multitrackState.textClips.firstOrNull()?.id.orEmpty()
+                selectedOverlayClipId = multitrackState.overlayClips.firstOrNull()?.id.orEmpty()
+            }
+        }
+        clipSegments.firstOrNull { it.id == activeClipSegmentId }?.clipEffects?.let { restoredFx ->
+            applyClipEffectsSnapshot(restoredFx)
+        }
         selectedCapCutFx = state.selectedCapCutFx
         selectedClipAnimation = state.selectedClipAnimation
         isStabilizationEnabled = state.isStabilizationEnabled
@@ -2272,6 +2893,14 @@ fun VideoEditorScreen(
             coroutineScope.launch {
                 try {
                     val persistResult = MediaUriManager.persistOrCopyMediaUri(context, uri, "video")
+                    if (!persistResult.isPersisted) {
+                        val errMsg = persistResult.warningMessage
+                            ?: "Could not persist access to this video safely. Please choose a local copy or a smaller file."
+                        missingVideoReason = errMsg
+                        showMissingVideoDialog = true
+                        Toast.makeText(context, "Relink blocked: $errMsg", Toast.LENGTH_LONG).show()
+                        return@launch
+                    }
                     val effectiveUri = persistResult.effectiveUri
                     val validation = MediaUriManager.validateMediaUri(context, effectiveUri.toString())
                     if (!validation.isAccessible) {
@@ -2360,32 +2989,40 @@ fun VideoEditorScreen(
         }
     }
 
-    // Validate primary video URI plus secondary music/background image URIs on Dispatchers.IO
-    LaunchedEffect(activeVideoUri, activeProjectData) {
+    // Validate primary video URI plus secondary music/background image URIs on Dispatchers.IO.
+    // Keyed on activeVideoUri + activeProjectData?.id so saving metadata does not re-probe or reset trims.
+    LaunchedEffect(activeVideoUri, activeProjectData?.id) {
         val primaryUriString = activeVideoUri?.toString().orEmpty()
         val primaryCheck = MediaUriManager.validateMediaUri(context, primaryUriString)
-        if (!primaryCheck.isAccessible) {
-            missingVideoReason = when (primaryCheck.status) {
-                MediaUriStatus.EMPTY -> "No video file is attached to this project. Please relink a video file."
-                else -> primaryCheck.message
+        when (primaryCheck.status) {
+            MediaUriStatus.EMPTY -> {
+                // Intentionally empty project (e.g., blank editor or AI Director storyboard):
+                // show the inline Choose Media state instead of a blocking missing-file error dialog.
+                missingVideoReason = ""
+                showMissingVideoDialog = false
             }
-            showMissingVideoDialog = true
-        } else {
-            val currentUri = activeVideoUri
-            if (currentUri != null) {
-                val meta = MediaUriManager.probeMediaMetadata(context, currentUri)
-                if (meta.durationMs > 0L) {
-                    val wasCleanBeforeProbe = !hasUnsavedChanges
-                    videoDurationMs = meta.durationMs
-                    val durSec = meta.durationMs / 1000f
-                    maxDurationSec = durSec
-                    if (endTimeSec <= 0f || endTimeSec > durSec || endTimeSec == 30f) {
-                        endTimeSec = durSec
-                    }
-                    if (wasCleanBeforeProbe) {
-                        lastSavedComparableState = normalizeComparableState(captureAutosaveState(playheadMsOverride = 0L))
+            MediaUriStatus.ACCESSIBLE -> {
+                showMissingVideoDialog = false
+                val currentUri = activeVideoUri
+                if (currentUri != null) {
+                    val meta = MediaUriManager.probeMediaMetadata(context, currentUri)
+                    if (meta.durationMs > 0L) {
+                        val wasCleanBeforeProbe = !hasUnsavedChanges
+                        videoDurationMs = meta.durationMs
+                        val durSec = meta.durationMs / 1000f
+                        maxDurationSec = durSec
+                        if (endTimeSec <= 0f || endTimeSec > durSec) {
+                            endTimeSec = durSec
+                        }
+                        if (wasCleanBeforeProbe) {
+                            lastSavedComparableState = normalizeComparableState(captureAutosaveState(playheadMsOverride = 0L))
+                        }
                     }
                 }
+            }
+            else -> {
+                missingVideoReason = primaryCheck.message
+                showMissingVideoDialog = true
             }
         }
 
@@ -2486,14 +3123,23 @@ fun VideoEditorScreen(
         }
     }
 
-    BackHandler(enabled = !isExporting && !isCutoutProcessing) {
+    BackHandler(enabled = !isExporting) {
         when {
+            isFullscreenPreview -> isFullscreenPreview = false
             showAiDirectorModal -> showAiDirectorModal = false
             isResolutionSheetOpen -> isResolutionSheetOpen = false
             activeTool != null -> {
                 if (activeTool == "sketch") {
                     activeSketchStrokes.clear()
                     currentDrawingPoints.clear()
+                }
+                if (activeTool == "color_grading") {
+                    colorGradingBeforeOpen?.let { prev ->
+                        activeColorGrading = prev
+                        syncActiveClipSegmentProperties()
+                    }
+                    colorGradingBeforeOpen = null
+                    compareOriginal = false
                 }
                 activeTool = null
             }
@@ -2503,20 +3149,64 @@ fun VideoEditorScreen(
         }
     }
 
-    // Apply Live Video Effects (SERP Filters, Intensity, Transition, Speed, Crop, 11 Adjustments, FX) to ExoPlayer
+    val v1Layout = remember(clipSegments.toList(), startTimeSec, endTimeSec, activeClipSegmentId) {
+        val segs = if (clipSegments.isNotEmpty()) {
+            clipSegments.toList()
+        } else {
+            val sMs = (startTimeSec * 1000f).toLong().coerceAtLeast(0L)
+            val eMs = (endTimeSec * 1000f).toLong().coerceAtLeast(sMs + 500L)
+            listOf(
+                com.example.domain.model.ProjectCutItem(
+                    id = activeClipSegmentId.ifBlank { "clip_0" },
+                    startMs = sMs,
+                    endMs = eMs,
+                    label = "Clip 1"
+                )
+            )
+        }
+        com.example.engine.Stage6TransitionEngine.computeV1TimelineLayout(segs)
+    }
+    val currentTimelineMs = remember(clipSegments.toList(), activeClipSegmentId, currentPlayheadMs) {
+        com.example.engine.MultitrackTimelineEngine.sourceToTimelineMs(
+            clipSegments.toList(),
+            activeClipSegmentId,
+            currentPlayheadMs
+        ).coerceAtLeast(0L)
+    }
+    val activeSegBounds = remember(clipSegments.toList(), activeClipSegmentId, startTimeSec, endTimeSec) {
+        val seg = clipSegments.firstOrNull { it.id == activeClipSegmentId }
+        val sMs = seg?.startMs ?: (startTimeSec * 1000f).toLong().coerceAtLeast(0L)
+        val eMs = seg?.endMs ?: (endTimeSec * 1000f).toLong().coerceAtLeast(sMs + 200L)
+        sMs to eMs
+    }
+    val isActiveClipEffectInWindow = remember(activeClipEffectsWindow, currentPlayheadMs, activeSegBounds) {
+        val relMs = (currentPlayheadMs - activeSegBounds.first).coerceAtLeast(0L)
+        val durMs = (activeSegBounds.second - activeSegBounds.first).coerceAtLeast(200L)
+        activeClipEffectsWindow.isEffectActiveAtClipRelativeMs(relMs, durMs)
+    }
+
+    // Apply Live Video Effects (SERP Filters, Intensity, Transition, Speed, Crop, 11 Adjustments, FX, Blur) to ExoPlayer
     LaunchedEffect(
         selectedFilter, filterIntensity, compareOriginal,
         selectedSpeed, selectedTransition, transitionDurationSec,
         selectedCrop, cropScale,
         adjBrightness, adjContrast, adjSaturation, adjWarmth,
         adjTint, adjHighlights, adjShadows, adjSharpen, adjFade, adjVignette, adjGrain,
-        selectedCapCutFx, bgRemoverConfig.enabled, bgRemoverConfig.blurAmount
+        selectedCapCutFx, bgRemoverConfig.enabled, bgRemoverConfig.blurAmount,
+        activeClipEffectsWindow.blurAmount, isActiveClipEffectInWindow,
+        activeColorGrading,
+        multitrackState.trackSettings
     ) {
         try {
+            val fxTrackVisible = multitrackState.isTrackVisible(com.example.engine.TimelineTrackIds.EFFECTS) && isActiveClipEffectInWindow
+            val a1Audible = com.example.engine.AudioTimelineCoordinator.isA1VideoAudioAudible(activeAudioStudio, multitrackState)
+            exoPlayer.volume = if (a1Audible) 1f else 0f
+            val bgBlur = if (bgRemoverConfig.enabled && bgRemoverConfig.mode == "blur") bgRemoverConfig.blurAmount.toFloat() else 0f
+            val effectiveBlur = maxOf(bgBlur, if (fxTrackVisible) activeClipEffectsWindow.blurAmount else 0f)
             val videoEffects = createVideoEffectsList(
-                filter = selectedFilter,
+                filter = if (fxTrackVisible) selectedFilter else "Normal",
                 speed = selectedSpeed,
-                transition = selectedTransition ?: "",
+                transition = "",
                 transitionDurationSec = transitionDurationSec,
                 cropRatio = selectedCrop,
                 cropScale = cropScale,
@@ -2524,21 +3214,22 @@ fun VideoEditorScreen(
                 overlayColor = overlayColor,
                 overlaySize = overlayFontSize,
                 overlayPosition = overlayPosition,
-                adjBrightness = adjBrightness,
-                adjContrast = adjContrast,
-                adjSaturation = adjSaturation,
-                adjWarmth = adjWarmth,
-                selectedCapCutFx = selectedCapCutFx,
-                filterIntensity = filterIntensity,
-                adjTint = adjTint,
-                adjHighlights = adjHighlights,
-                adjShadows = adjShadows,
-                adjSharpen = adjSharpen,
-                adjFade = adjFade,
-                adjVignette = adjVignette,
-                adjGrain = adjGrain,
-                bgBlurAmount = if (bgRemoverConfig.enabled && bgRemoverConfig.mode == "blur") bgRemoverConfig.blurAmount.toFloat() else 0f,
-                compareOriginal = compareOriginal
+                adjBrightness = if (fxTrackVisible) adjBrightness else 0f,
+                adjContrast = if (fxTrackVisible) adjContrast else 0f,
+                adjSaturation = if (fxTrackVisible) adjSaturation else 0f,
+                adjWarmth = if (fxTrackVisible) adjWarmth else 0f,
+                selectedCapCutFx = if (fxTrackVisible) selectedCapCutFx else "None",
+                filterIntensity = if (fxTrackVisible) filterIntensity else 0f,
+                adjTint = if (fxTrackVisible) adjTint else 0f,
+                adjHighlights = if (fxTrackVisible) adjHighlights else 0f,
+                adjShadows = if (fxTrackVisible) adjShadows else 0f,
+                adjSharpen = if (fxTrackVisible) adjSharpen else 0f,
+                adjFade = if (fxTrackVisible) adjFade else 0f,
+                adjVignette = if (fxTrackVisible) adjVignette else 0f,
+                adjGrain = if (fxTrackVisible) adjGrain else 0f,
+                bgBlurAmount = effectiveBlur,
+                compareOriginal = compareOriginal || !fxTrackVisible,
+                proColorGrading = if (fxTrackVisible) activeColorGrading else null
             )
             exoPlayer.setVideoEffects(videoEffects)
             exoPlayer.setPlaybackSpeed(selectedSpeed)
@@ -2547,7 +3238,7 @@ fun VideoEditorScreen(
         }
     }
 
-    // Poll ExoPlayer position for real-time Keyframe interpolation, Timeline scrubber, and Speed Curve preview
+    // Poll ExoPlayer position for real-time Keyframe interpolation, Timeline scrubber, Speed Curve, and continuous V1 Playback
     LaunchedEffect(exoPlayer) {
         while (true) {
             val posMs = exoPlayer.currentPosition
@@ -2555,13 +3246,24 @@ fun VideoEditorScreen(
             currentPlayheadMs = posMs
             isPlayerPlaying = playing
             if (playing) {
-                val activeSeg = clipSegments.firstOrNull { it.id == activeClipSegmentId }
+                val activeIdx = clipSegments.indexOfFirst { it.id == activeClipSegmentId }
+                val activeSeg = if (activeIdx >= 0) clipSegments[activeIdx] else null
                 val segStartMs = activeSeg?.startMs ?: (startTimeSec * 1000f).toLong()
                 val segEndMs = activeSeg?.endMs ?: (endTimeSec * 1000f).toLong().coerceAtLeast(segStartMs + 500L)
                 val segDurMs = (segEndMs - segStartMs).coerceAtLeast(100L)
                 val normPos = ((posMs - segStartMs).toFloat() / segDurMs.toFloat()).coerceIn(0f, 1f)
                 val liveCurveSpeed = com.example.engine.SpeedCurveMath.sampleSpeedAt(activeSpeedCurve, normPos)
                 runCatching { exoPlayer.setPlaybackSpeed(liveCurveSpeed.coerceIn(0.1f, 8.0f)) }
+
+                // Advance sequentially across V1 multi-clip cuts during continuous playback
+                if (activeIdx >= 0 && clipSegments.size > 1 && posMs >= segEndMs - 30L) {
+                    val nextSeg = clipSegments.getOrNull(activeIdx + 1)
+                    if (nextSeg != null) {
+                        selectClipSegment(nextSeg)
+                    } else if (posMs >= segEndMs) {
+                        selectClipSegment(clipSegments.first())
+                    }
+                }
 
                 val previewStop = speedPreviewEndMs
                 if (previewStop != null && posMs >= previewStop) {
@@ -2705,7 +3407,8 @@ fun VideoEditorScreen(
                     motionTracking = activeMotionTracking,
                     objectRemoval = activeObjectRemoval,
                     smartCut = activeSmartCut,
-                    audioStudio = activeAudioStudio
+                    audioStudio = activeAudioStudio,
+                    colorGrading = activeColorGrading
                 )
             )
         }
@@ -2771,13 +3474,18 @@ fun VideoEditorScreen(
                             activeExportSession = session
                         }
 
-                        // Step A: Build real video item sequence (reversing + variable-speed preprocessing ONLY where needed)
-                        val videoEditedItems = mutableListOf<EditedMediaItem>()
-                        var totalFinalDurationMs = 0L
+                        // Step A: Preprocess each V1 segment once (Reverse / SpeedCurve / ObjectRemoval / MotionTracking)
+                        data class PreprocessedSegmentSource(
+                            val sourceUri: Uri,
+                            val isAlreadyTrimmed: Boolean,
+                            val media3Speed: Float
+                        )
+                        val preprocessedSources = HashMap<Int, PreprocessedSegmentSource>()
                         val preprocessTotal = reversedSegmentsCount + variableSpeedSegmentsCount + objectRemovalSegmentsCount + trackedSegmentsCount
                         var preprocessDone = 0
 
-                        for (seg in exportSegments) {
+                        for (segIdx in exportSegments.indices) {
+                            val seg = exportSegments[segIdx]
                             if (isExportCancelRequested || preprocessCancelled.get()) {
                                 callback.onError("Export cancelled.")
                                 return@runValidatedExport session
@@ -2788,8 +3496,6 @@ fun VideoEditorScreen(
                             val usesRealSpeedEngine = segSpeedCurve.requiresRealSpeedEngine()
                             val segTimeMap = com.example.engine.SpeedCurveMath.buildTimeMap(segSpeedCurve, segDurMs)
                             val media3Speed = if (usesRealSpeedEngine) 1.0f else (segSpeedCurve.constantSpeedValueOrNull() ?: seg.speed).coerceIn(0.1f, 8.0f)
-                            val segOutDurMs = segTimeMap.totalOutputDurationMs.coerceAtLeast(200L)
-                            totalFinalDurationMs += segOutDurMs
 
                             var stageSourceUri = currentExportUri
                             var stageStartMs = seg.startMs.coerceAtLeast(0L)
@@ -2848,7 +3554,7 @@ fun VideoEditorScreen(
                                 }
                             }
 
-                            // 2. Optional Real Variable-Speed / >8x Pass (never double-applied by Media3)
+                            // 2. Optional Real Variable-Speed / >8x Pass
                             if (usesRealSpeedEngine) {
                                 val speedFile = File(
                                     context.cacheDir,
@@ -2900,8 +3606,7 @@ fun VideoEditorScreen(
 
                             val segTracking = restoreTrackingWithSidecar(seg.motionTracking)
 
-                            // 3. Optional Real Object Removal / Offline Inpainting Pass
-                            // Strict order: Reverse -> Speed Curve -> Object Removal -> Motion Tracking Overlays
+                            // 3. Optional Real Object Removal Pass
                             val segOrm = restoreObjectRemovalWithSidecar(seg.objectRemoval)
                             if (segOrm.isRenderable()) {
                                 val ormFile = File(
@@ -2956,7 +3661,7 @@ fun VideoEditorScreen(
                                 }
                             }
 
-                            // 4. Optional Real Motion Tracking Attachment Pass (after Object Removal so overlays stay crisp)
+                            // 4. Optional Real Motion Tracking Attachment Pass
                             if (segTracking.hasRenderableAttachments()) {
                                 val trackFile = File(
                                     context.cacheDir,
@@ -3011,68 +3716,188 @@ fun VideoEditorScreen(
                                 }
                             }
 
+                            preprocessedSources[segIdx] = PreprocessedSegmentSource(
+                                sourceUri = stageSourceUri,
+                                isAlreadyTrimmed = isClipAlreadyTrimmed,
+                                media3Speed = media3Speed
+                            )
+                        }
+
+                        // Step B: Decompose V1 cuts & transition junctions into synchronized Media3 chunks
+                        val baseA1Audible = com.example.engine.AudioTimelineCoordinator.isA1VideoAudioAudible(activeAudioStudio, multitrackState)
+                        val baseA1Gain = if (!baseA1Audible) 0f else (
+                            videoVolume * (com.example.engine.AudioTimelineCoordinator.effectiveA1TrackGain(activeAudioStudio) / 100f)
+                        ).coerceIn(0f, 200f)
+                        val baseA1Pan = com.example.engine.AudioTimelineCoordinator.effectiveA1Pan(activeAudioStudio)
+
+                        val stage6Plan = com.example.engine.Stage6ExportPlanBuilder.buildPlan(
+                            segments = exportSegments,
+                            sourceVideoUri = currentExportUri.toString(),
+                            a1Audible = baseA1Audible,
+                            a1GainPercent = baseA1Gain,
+                            a1PanBalance = baseA1Pan
+                        )
+
+                        val exportFxVisible = multitrackState.isTrackVisible(com.example.engine.TimelineTrackIds.EFFECTS)
+                        val exportV2Visible = multitrackState.isTrackVisible(com.example.engine.TimelineTrackIds.V2_OVERLAY)
+                        val exportTextVisible = multitrackState.isTrackVisible(com.example.engine.TimelineTrackIds.TEXT)
+                        val exportCaptionsVisible = showCaptions && multitrackState.isTrackVisible(com.example.engine.TimelineTrackIds.CAPTIONS)
+                        val v2ExportOverlays = if (exportV2Visible) {
+                            multitrackState.overlayClips.filter {
+                                it.isEnabled && it.uri.isNotBlank() &&
+                                    com.example.engine.AudioTimelineCoordinator.isUriReadable(context, it.uri)
+                            }
+                        } else emptyList()
+                        val textExportLayers = if (exportTextVisible) multitrackState.textClips else emptyList()
+
+                        val videoEditedItems = mutableListOf<EditedMediaItem>()
+                        for (chunk in stage6Plan.videoChunks) {
+                            if (isExportCancelRequested || preprocessCancelled.get()) {
+                                callback.onError("Export cancelled.")
+                                return@runValidatedExport session
+                            }
+                            val seg = chunk.segment
+                            val prep = preprocessedSources[chunk.segmentIndex] ?: PreprocessedSegmentSource(
+                                sourceUri = currentExportUri,
+                                isAlreadyTrimmed = false,
+                                media3Speed = seg.speed.coerceIn(0.1f, 8.0f)
+                            )
+                            val chunkSrcStart = if (prep.isAlreadyTrimmed) {
+                                (chunk.sourceStartMs - seg.startMs).coerceAtLeast(0L)
+                            } else {
+                                chunk.sourceStartMs.coerceAtLeast(0L)
+                            }
+                            val chunkSrcEnd = if (prep.isAlreadyTrimmed) {
+                                (chunk.sourceEndMs - seg.startMs).coerceAtLeast(chunkSrcStart + 100L)
+                            } else {
+                                chunk.sourceEndMs.coerceAtLeast(chunkSrcStart + 100L)
+                            }
+                            val chunkDurMs = (chunkSrcEnd - chunkSrcStart).coerceAtLeast(100L)
+                            val segFx = seg.clipEffects
+                            val legacyBlur = if (bgRemoverConfig.enabled && bgRemoverConfig.mode == "blur") bgRemoverConfig.blurAmount.toFloat() else 0f
+
+                            // Optional DualClipTransitionGlEffect when chunk represents an overlap junction
+                            val junctionEffect: Effect? = chunk.interClipJunction?.let { j ->
+                                val inPrep = preprocessedSources[j.junctionIndex + 1]
+                                val inUriStr = (inPrep?.sourceUri ?: currentExportUri).toString()
+                                val inSrcStart = if (inPrep?.isAlreadyTrimmed == true) 0L else j.incomingSegment.startMs.coerceAtLeast(0L)
+                                val inFx = j.incomingSegment.clipEffects
+                                val inFilter = if (exportFxVisible) j.incomingSegment.filterName.ifBlank { "Normal" } else "Normal"
+                                val inMatrix = if (inFilter != "Normal" || inFx?.hasActiveAdjustments() == true) {
+                                    val inGrade = com.example.engine.Stage6PerClipEffectsEngine.toSerpProGrade(inFx)
+                                    val row4x5 = com.example.engine.SerpFilterStudioEngine.computeBlendedColorMatrix4x5(
+                                        filterId = inFilter,
+                                        intensity = j.incomingSegment.filterIntensity.coerceIn(0f, 1f),
+                                        adjustments = inGrade,
+                                        includeFilterTonePreset = true
+                                    )
+                                    com.example.engine.SerpFilterStudioEngine.toMedia3ColumnMajor4x4Matrix(row4x5)
+                                } else null
+                                com.example.engine.DualClipTransitionGlEffect(
+                                    incomingUri = inUriStr,
+                                    incomingSourceStartMs = inSrcStart,
+                                    overlapDurationMs = j.overlapMs,
+                                    transitionType = j.transition.type,
+                                    direction = j.transition.direction,
+                                    incomingColorMatrix4x4 = inMatrix
+                                )
+                            }
+
                             val segEffects = createVideoEffectsList(
-                                filter = seg.filterName.ifBlank { selectedFilter },
-                                speed = media3Speed,
-                                transition = selectedTransition ?: "",
+                                filter = if (exportFxVisible) seg.filterName.ifBlank { selectedFilter } else "Normal",
+                                speed = prep.media3Speed,
+                                transition = "",
                                 transitionDurationSec = transitionDurationSec,
                                 cropRatio = selectedCrop,
                                 cropScale = cropScale,
-                                overlayText = overlayText,
+                                overlayText = if (exportTextVisible && textExportLayers.isEmpty()) overlayText else "",
                                 overlayColor = overlayColor,
                                 overlaySize = overlayFontSize,
                                 overlayPosition = overlayPosition,
                                 keyframes = keyframes.toList(),
-                                stickerEmoji = stickerEmoji,
+                                stickerEmoji = if (exportTextVisible) stickerEmoji else "",
                                 resolution = "$selectedResolution ${selectedFps}fps",
                                 captions = captions.toList(),
                                 captionStyle = captionStyle,
-                                showCaptions = showCaptions,
-                                adjBrightness = adjBrightness,
-                                adjContrast = adjContrast,
-                                adjSaturation = adjSaturation,
-                                adjWarmth = adjWarmth,
-                                selectedCapCutFx = selectedCapCutFx,
+                                showCaptions = exportCaptionsVisible,
+                                adjBrightness = if (exportFxVisible) (segFx?.brightness ?: adjBrightness) else 0f,
+                                adjContrast = if (exportFxVisible) (segFx?.contrast ?: adjContrast) else 0f,
+                                adjSaturation = if (exportFxVisible) (segFx?.saturation ?: adjSaturation) else 0f,
+                                adjWarmth = if (exportFxVisible) (segFx?.warmth ?: adjWarmth) else 0f,
+                                selectedCapCutFx = if (exportFxVisible) (segFx?.capCutFx ?: selectedCapCutFx) else "None",
                                 sketches = videoSketches.toList(),
                                 sourceWidth = sourceWidth,
                                 sourceHeight = sourceHeight,
-                                filterIntensity = seg.filterIntensity.coerceIn(0f, 1f),
-                                adjTint = adjTint,
-                                adjHighlights = adjHighlights,
-                                adjShadows = adjShadows,
-                                adjSharpen = adjSharpen,
-                                adjFade = adjFade,
-                                adjVignette = adjVignette,
-                                adjGrain = adjGrain,
+                                filterIntensity = if (exportFxVisible) seg.filterIntensity.coerceIn(0f, 1f) else 0f,
+                                adjTint = if (exportFxVisible) (segFx?.tint ?: adjTint) else 0f,
+                                adjHighlights = if (exportFxVisible) (segFx?.highlights ?: adjHighlights) else 0f,
+                                adjShadows = if (exportFxVisible) (segFx?.shadows ?: adjShadows) else 0f,
+                                adjSharpen = if (exportFxVisible) (segFx?.sharpen ?: adjSharpen) else 0f,
+                                adjFade = if (exportFxVisible) (segFx?.fade ?: adjFade) else 0f,
+                                adjVignette = if (exportFxVisible) (segFx?.vignette ?: adjVignette) else 0f,
+                                adjGrain = if (exportFxVisible) (segFx?.grain ?: adjGrain) else 0f,
                                 rotationDegrees = rotationDegrees,
                                 flipHorizontal = flipHorizontal,
                                 flipVertical = flipVertical,
                                 overlayFontStyle = overlayFontStyle,
-                                bgBlurAmount = if (bgRemoverConfig.enabled && bgRemoverConfig.mode == "blur") bgRemoverConfig.blurAmount.toFloat() else 0f,
-                                pipOverlayBitmap = pipOverlayBitmap
+                                bgBlurAmount = maxOf(legacyBlur, if (exportFxVisible && segFx?.enabled == true) segFx.blurAmount else 0f),
+                                pipOverlayBitmap = if (exportV2Visible && v2ExportOverlays.isEmpty()) pipOverlayBitmap else null,
+                                compareOriginal = !exportFxVisible,
+                                proColorGrading = if (exportFxVisible) restoreColorGradingWithSidecar(seg.colorGrading) else null,
+                                timelineOffsetMs = chunk.timelineOffsetMs,
+                                textLayers = textExportLayers,
+                                v2Overlays = v2ExportOverlays,
+                                clipEffects = if (exportFxVisible) segFx else null,
+                                fadeInDurationMs = chunk.fadeInDurationMs,
+                                fadeOutDurationMs = chunk.fadeOutDurationMs,
+                                clipDurationMs = chunkDurMs,
+                                extraTransitionEffect = junctionEffect,
+                                context = context
                             )
 
-                            val segAudioProcessors = buildExportAudioProcessors(
-                                speed = media3Speed,
-                                volumePercent = videoVolume,
-                                fadeInSec = audioFadeInSec,
-                                fadeOutSec = audioFadeOutSec,
-                                totalDurationMs = segOutDurMs
-                            )
+                            val segAudioCfg = seg.audioStudio ?: activeAudioStudio
+                            val exportA1Audible = com.example.engine.AudioTimelineCoordinator.isA1VideoAudioAudible(segAudioCfg, multitrackState)
+                            val segA1Gain = if (!exportA1Audible) 0f else (
+                                videoVolume * (com.example.engine.AudioTimelineCoordinator.effectiveA1TrackGain(segAudioCfg) / 100f)
+                            ).coerceIn(0f, 200f)
+                            val segA1Pan = com.example.engine.AudioTimelineCoordinator.effectiveA1Pan(segAudioCfg)
 
-                            val mediaItem = if (isClipAlreadyTrimmed) {
-                                MediaItem.fromUri(stageSourceUri)
-                            } else {
-                                MediaItem.Builder()
-                                    .setUri(stageSourceUri)
-                                    .setClippingConfiguration(
-                                        MediaItem.ClippingConfiguration.Builder()
-                                            .setStartPositionMs(stageStartMs)
-                                            .setEndPositionMs(stageEndMs)
-                                            .build()
-                                    )
-                                    .build()
+                            val segAudioProcessors = mutableListOf<AudioProcessor>()
+                            if (prep.media3Speed != 1.0f) {
+                                segAudioProcessors.add(
+                                    SonicAudioProcessor().apply {
+                                        setSpeed(prep.media3Speed)
+                                        setPitch(1.0f)
+                                    }
+                                )
                             }
+                            val junctionFadeOutSec = if (chunk.interClipJunction != null) {
+                                (chunkDurMs / 1000f).coerceAtLeast(0.05f)
+                            } else 0f
+                            val segDspProc = com.example.engine.SerpDspAudioProcessor(
+                                initialConfig = com.example.engine.SerpDspRuntimeConfig(
+                                    gainPercent = segA1Gain,
+                                    panBalance = segA1Pan,
+                                    fadeOutSec = junctionFadeOutSec,
+                                    totalDurationMs = chunkDurMs,
+                                    limiterEnabled = false,
+                                    forceStereoOutput = true
+                                ),
+                                alwaysActiveInGraph = false
+                            )
+                            if (segDspProc.runtimeConfig.hasActiveProcessing()) {
+                                segAudioProcessors.add(segDspProc)
+                            }
+
+                            val mediaItem = MediaItem.Builder()
+                                .setUri(prep.sourceUri)
+                                .setClippingConfiguration(
+                                    MediaItem.ClippingConfiguration.Builder()
+                                        .setStartPositionMs(chunkSrcStart)
+                                        .setEndPositionMs(chunkSrcEnd)
+                                        .build()
+                                )
+                                .build()
 
                             val itemBuilder = EditedMediaItem.Builder(mediaItem)
                             if (segAudioProcessors.isNotEmpty() || segEffects.isNotEmpty()) {
@@ -3081,34 +3906,157 @@ fun VideoEditorScreen(
                             videoEditedItems.add(itemBuilder.build())
                         }
 
-                        val finalDurationMs = totalFinalDurationMs.coerceAtLeast(500L)
+                        val finalDurationMs = stage6Plan.totalDurationMs.coerceAtLeast(500L)
                         val sequences = mutableListOf(EditedMediaItemSequence(videoEditedItems))
 
-                        val currentMusicUri = musicUri
-                        if (currentMusicUri != null) {
-                            val musicClipping = MediaItem.ClippingConfiguration.Builder()
-                                .setEndPositionMs(finalDurationMs)
-                                .build()
-                            val musicMediaItem = MediaItem.Builder()
-                                .setUri(currentMusicUri)
-                                .setClippingConfiguration(musicClipping)
-                                .build()
-                            val musicAudioProcessors = buildExportAudioProcessors(
-                                speed = 1.0f,
-                                volumePercent = musicVolume,
-                                fadeInSec = audioFadeInSec,
-                                fadeOutSec = audioFadeOutSec,
-                                totalDurationMs = finalDurationMs
-                            )
-                            val editedMusicItemBuilder = EditedMediaItem.Builder(musicMediaItem)
-                                .setRemoveVideo(true)
-                            if (musicAudioProcessors.isNotEmpty()) {
-                                editedMusicItemBuilder.setEffects(Effects(musicAudioProcessors, emptyList()))
+                        // Collect A2/A3/A4 + transition incoming A1 + audible V2 Video PiP audio placements
+                        val anySoloInExport = com.example.engine.AudioTimelineCoordinator.isAnySoloActive(activeAudioStudio)
+                        val placements = mutableListOf<com.example.engine.ExportAudioPlacement>()
+
+                        stage6Plan.incomingTransitionAudioPlacements.forEach { inA1 ->
+                            val preIn = preprocessedSources[
+                                stage6Plan.v1Layout.junctions.firstOrNull {
+                                    "trans_a1_in_${it.junctionIndex}" == inA1.clip.id
+                                }?.junctionIndex?.plus(1) ?: -1
+                            ]
+                            if (preIn == null || !preIn.isAlreadyTrimmed) {
+                                placements.add(inA1)
+                            } else {
+                                placements.add(
+                                    inA1.copy(
+                                        clip = inA1.clip.copy(
+                                            uri = preIn.sourceUri.toString(),
+                                            sourceStartMs = 0L,
+                                            sourceEndMs = inA1.clip.durationMs
+                                        )
+                                    )
+                                )
                             }
-                            sequences.add(EditedMediaItemSequence(editedMusicItemBuilder.build()))
                         }
 
-                        val composition = Composition.Builder(sequences).build()
+                        // Include V2 Video PiP audio if unmuted, audible, and source media contains an audio track
+                        v2ExportOverlays.filter { it.isVideo && !it.isMuted && it.volumePercent > 0.5f && it.durationMs > 0L }.forEach { pipClip ->
+                            val hasAudio = runCatching {
+                                val ex = android.media.MediaExtractor()
+                                try {
+                                    ex.setDataSource(context, Uri.parse(pipClip.uri), null)
+                                    (0 until ex.trackCount).any { idx ->
+                                        ex.getTrackFormat(idx).getString(android.media.MediaFormat.KEY_MIME)?.startsWith("audio/") == true
+                                    }
+                                } finally {
+                                    runCatching { ex.release() }
+                                }
+                            }.getOrDefault(false)
+                            if (hasAudio) {
+                                placements.add(
+                                    com.example.engine.ExportAudioPlacement(
+                                        trackType = com.example.engine.AudioTrackType.SOUND_EFFECT,
+                                        clip = com.example.engine.AudioClipItem(
+                                            id = "pip_aud_${pipClip.id}",
+                                            title = pipClip.label,
+                                            uri = pipClip.uri,
+                                            sourceStartMs = pipClip.sourceStartMs.coerceAtLeast(0L),
+                                            sourceEndMs = (pipClip.sourceStartMs + pipClip.durationMs).coerceAtLeast(pipClip.sourceStartMs + 200L),
+                                            timelineStartMs = pipClip.timelineStartMs.coerceAtLeast(0L),
+                                            volumePercent = pipClip.volumePercent
+                                        ),
+                                        effectiveGainPercent = pipClip.volumePercent.coerceIn(0f, 150f),
+                                        panBalance = 0f,
+                                        keyframes = emptyList()
+                                    )
+                                )
+                            }
+                        }
+
+                        activeAudioStudio.tracks.forEach { track ->
+                            if (track.type == com.example.engine.AudioTrackType.ORIGINAL_VIDEO) return@forEach
+                            if (!com.example.engine.AudioTimelineCoordinator.isTrackAudible(track, multitrackState, anySoloInExport)) {
+                                return@forEach
+                            }
+                            track.clips.forEach { aClip ->
+                                if (aClip.isMuted || aClip.uri.isBlank() || aClip.durationMs <= 0L) return@forEach
+                                if (!com.example.engine.AudioTimelineCoordinator.isUriReadable(context, aClip.uri)) return@forEach
+
+                                val kfs = if (track.type == com.example.engine.AudioTrackType.BACKGROUND_MUSIC) {
+                                    com.example.engine.AudioTimelineCoordinator.computeDuckingKeyframesForClip(aClip, activeAudioStudio)
+                                } else {
+                                    aClip.keyframes
+                                }
+                                val effGain = (aClip.volumePercent * (track.trackGain / 100f)).coerceIn(0f, 200f)
+                                val effPan = (aClip.panBalance + track.panBalance).coerceIn(-1f, 1f)
+                                placements.add(
+                                    com.example.engine.ExportAudioPlacement(
+                                        trackType = track.type,
+                                        clip = aClip,
+                                        effectiveGainPercent = effGain,
+                                        panBalance = effPan,
+                                        keyframes = kfs
+                                    )
+                                )
+                            }
+                        }
+
+                        // Include standalone legacy musicUri ONLY if no explicit A2 BACKGROUND_MUSIC clip replaced it (avoids duplication)
+                        val hasExplicitExportA2 = placements.any { it.trackType == com.example.engine.AudioTrackType.BACKGROUND_MUSIC }
+                        val currentMusicUri = musicUri
+                        val exportA2Muted = multitrackState.isTrackMuted(com.example.engine.TimelineTrackIds.A2_MUSIC)
+                        if (!hasExplicitExportA2 && currentMusicUri != null && !exportA2Muted && !anySoloInExport &&
+                            com.example.engine.AudioTimelineCoordinator.isUriReadable(context, currentMusicUri.toString())
+                        ) {
+                            val legacyMusicClip = com.example.engine.AudioClipItem(
+                                id = "legacy_music",
+                                title = musicTitle.ifBlank { "Music" },
+                                uri = currentMusicUri.toString(),
+                                sourceStartMs = 0L,
+                                sourceEndMs = finalDurationMs,
+                                timelineStartMs = 0L,
+                                volumePercent = musicVolume
+                            )
+                            placements.add(
+                                com.example.engine.ExportAudioPlacement(
+                                    trackType = com.example.engine.AudioTrackType.BACKGROUND_MUSIC,
+                                    clip = legacyMusicClip,
+                                    effectiveGainPercent = musicVolume.coerceIn(0f, 200f),
+                                    panBalance = 0f,
+                                    keyframes = com.example.engine.AudioTimelineCoordinator.computeDuckingKeyframesForClip(
+                                        legacyMusicClip,
+                                        activeAudioStudio
+                                    )
+                                )
+                            )
+                        }
+
+                        if (placements.isNotEmpty()) {
+                            sequences.addAll(
+                                com.example.engine.AudioTimelineCoordinator.buildMedia3OffsetAudioSequences(
+                                    placements = placements,
+                                    maxTimelineDurationMs = finalDurationMs
+                                )
+                            )
+                        }
+
+                        // Apply Master Volume, 5-Band EQ, Threshold Noise Gate, Delay FX, Master Fades & Soft-Knee Limiter ONCE on Composition output
+                        val masterExportProcessor = com.example.engine.SerpDspAudioProcessor(
+                            initialConfig = com.example.engine.SerpDspRuntimeConfig(
+                                gainPercent = activeAudioStudio.masterVolume,
+                                panBalance = 0f,
+                                fadeInSec = audioFadeInSec.coerceAtLeast(activeAudioStudio.effects.fadeInSec),
+                                fadeOutSec = audioFadeOutSec.coerceAtLeast(activeAudioStudio.effects.fadeOutSec),
+                                totalDurationMs = finalDurationMs,
+                                eqConfig = activeAudioStudio.eq,
+                                nrConfig = activeAudioStudio.noiseReduction,
+                                effectsConfig = activeAudioStudio.effects,
+                                duckingConfig = activeAudioStudio.ducking,
+                                limiterEnabled = activeAudioStudio.masterLimiterEnabled,
+                                forceStereoOutput = true
+                            ),
+                            alwaysActiveInGraph = false
+                        )
+                        val compBuilder = Composition.Builder(sequences)
+                        if (masterExportProcessor.runtimeConfig.hasActiveProcessing() || !activeAudioStudio.masterLimiterEnabled) {
+                            compBuilder.setEffects(Effects(listOf(masterExportProcessor as AudioProcessor), emptyList()))
+                        }
+                        val composition = compBuilder.build()
 
                         val transformer = Transformer.Builder(context)
                             .addListener(object : Transformer.Listener {
@@ -3241,37 +4189,47 @@ fun VideoEditorScreen(
         modifier = modifier.fillMaxSize(),
         containerColor = ObsidianBackground,
         topBar = {
-            CapCutTopBar(
-                fileName = activeFileName,
-                selectedResolution = selectedResolution,
-                selectedFps = selectedFps,
-                canUndo = undoStack.isNotEmpty(),
-                canRedo = redoStack.isNotEmpty(),
-                onBackClick = {
-                    if (hasUnsavedChanges) {
-                        showUnsavedChangesDialog = true
-                    } else {
-                        onNavigateBack()
-                    }
-                },
-                onUndoClick = { handleUndo() },
-                onRedoClick = { handleRedo() },
-                onResolutionClick = { isResolutionSheetOpen = true },
-                onExportClick = {
-                    pushStateSnapshot()
-                    activeTool = "export"
-                },
-                onSaveProjectClick = {
-                    saveProjectNameInput = activeProjectData?.name ?: activeFileName.substringBeforeLast(".")
-                    showSaveProjectDialog = true
-                },
-                onAiDirectorClick = { showAiDirectorModal = true }
-            )
+            if (!isFullscreenPreview) {
+                CapCutTopBar(
+                    fileName = activeFileName,
+                    selectedResolution = selectedResolution,
+                    selectedFps = selectedFps,
+                    canUndo = undoStack.isNotEmpty(),
+                    canRedo = redoStack.isNotEmpty(),
+                    onBackClick = {
+                        if (hasUnsavedChanges) {
+                            showUnsavedChangesDialog = true
+                        } else {
+                            onNavigateBack()
+                        }
+                    },
+                    onUndoClick = { handleUndo() },
+                    onRedoClick = { handleRedo() },
+                    onResolutionClick = { isResolutionSheetOpen = true },
+                    onExportClick = {
+                        pushStateSnapshot()
+                        activeTool = "export"
+                    },
+                    onSaveProjectClick = {
+                        saveProjectNameInput = activeProjectData?.name ?: activeFileName.substringBeforeLast(".")
+                        showSaveProjectDialog = true
+                    },
+                    onAiDirectorClick = { showAiDirectorModal = true }
+                )
+            }
         }
     ) { innerPadding ->
         val density = LocalDensity.current
         val isImeVisible = WindowInsets.ime.getBottom(density) > 0
-        val showTimelineScrubber = activeVideoUri != null && !(isImeVisible && activeTool != null)
+        val showTimelineScrubber = !isFullscreenPreview && activeVideoUri != null && !(isImeVisible && activeTool != null)
+        val hasPreviewGuideOverlays = bgRemoverConfig.enabled ||
+            isStabilizationEnabled ||
+            isHdEnhancementEnabled ||
+            isOpticalFlowEnabled ||
+            newtonConfig.enabled ||
+            tiktokWatermarkConfig.enabled ||
+            spatial3DConfig.enabled ||
+            hollywoodLutConfig.enabled
 
         BoxWithConstraints(
             modifier = Modifier
@@ -3281,6 +4239,8 @@ fun VideoEditorScreen(
                 .imePadding()
         ) {
             val availableHeight = maxHeight
+            val isLandscape = maxWidth > maxHeight
+            val isSideBySide = isLandscape && !isFullscreenPreview
             val hasExtraTracks = (captions.isNotEmpty() && showCaptions && videoDurationMs > 0) ||
                 (videoSketches.isNotEmpty() && videoDurationMs > 0)
             val estimatedTimelineHeight = when {
@@ -3289,25 +4249,26 @@ fun VideoEditorScreen(
                 else -> 122.dp
             }
             val minPreviewHeight = when {
+                isFullscreenPreview -> availableHeight
+                isSideBySide -> 180.dp
                 isImeVisible -> (availableHeight * 0.30f).coerceIn(96.dp, 200.dp)
                 activeTool != null -> (availableHeight * 0.36f).coerceIn(170.dp, 360.dp)
                 else -> (availableHeight * 0.45f).coerceIn(210.dp, 480.dp)
             }
-            val maxToolPanelHeight = if (activeTool != null) {
-                (availableHeight - minPreviewHeight - estimatedTimelineHeight - 24.dp)
-                    .coerceIn(150.dp, 360.dp)
-            } else {
-                120.dp
+            val maxToolPanelHeight = when {
+                activeTool == null -> 120.dp
+                isSideBySide -> (availableHeight - estimatedTimelineHeight - 72.dp).coerceIn(110.dp, 320.dp)
+                else -> (availableHeight - minPreviewHeight - estimatedTimelineHeight - 24.dp).coerceIn(150.dp, 360.dp)
             }
 
             Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(bottom = 8.dp),
+                    .padding(bottom = if (isFullscreenPreview) 0.dp else 8.dp),
                 verticalArrangement = Arrangement.SpaceBetween,
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
-            if (autosaveErrorMessage != null) {
+            if (!isFullscreenPreview && autosaveErrorMessage != null) {
                 Surface(
                     color = RadiantPink.copy(alpha = 0.16f),
                     shape = RoundedCornerShape(10.dp),
@@ -3347,7 +4308,7 @@ fun VideoEditorScreen(
                 }
             }
 
-            if (corruptDraftMessage != null) {
+            if (!isFullscreenPreview && corruptDraftMessage != null) {
                 Surface(
                     color = orangeAccent.copy(alpha = 0.16f),
                     shape = RoundedCornerShape(10.dp),
@@ -3386,17 +4347,30 @@ fun VideoEditorScreen(
                 }
             }
 
+            val currentShowTimelineScrubber by rememberUpdatedState(showTimelineScrubber)
+            val currentMaxToolPanelHeight by rememberUpdatedState(maxToolPanelHeight)
+            val currentHasPreviewGuideOverlays by rememberUpdatedState(hasPreviewGuideOverlays)
+            val currentIsSideBySide by rememberUpdatedState(isSideBySide)
+
+            val previewPane = remember {
+                movableContentOf<Modifier> { paneModifier ->
+            val isSideBySide = currentIsSideBySide
+            val hasPreviewGuideOverlays = currentHasPreviewGuideOverlays
             // Media3 ExoPlayer Container + Live AspectRatioFrameLayout + Interactive Crop Overlay
             GlassCard(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f)
-                    .heightIn(min = minPreviewHeight)
-                    .padding(horizontal = 16.dp, vertical = 4.dp)
+                modifier = paneModifier
+                    .padding(
+                        horizontal = if (isFullscreenPreview) 0.dp else if (isSideBySide) 4.dp else 16.dp,
+                        vertical = if (isFullscreenPreview) 0.dp else 4.dp
+                    )
                     .testTag("video_preview_container"),
-                shape = RoundedCornerShape(24.dp),
+                shape = RoundedCornerShape(if (isFullscreenPreview) 0.dp else 20.dp),
                 backgroundColor = CharcoalSurface,
-                borderColor = if (activeTool == "crop") orangeAccent.copy(alpha = 0.8f) else GlassBorder
+                borderColor = when {
+                    isFullscreenPreview -> Color.Transparent
+                    activeTool == "crop" -> orangeAccent.copy(alpha = 0.8f)
+                    else -> GlassBorder
+                }
             ) {
                 Box(
                     modifier = Modifier
@@ -3440,7 +4414,7 @@ fun VideoEditorScreen(
                                 factory = { ctx ->
                                     (LayoutInflater.from(ctx).inflate(R.layout.texture_player_view, null) as PlayerView).apply {
                                         player = exoPlayer
-                                        useController = true
+                                        useController = false
                                         resizeMode = when (selectedCrop) {
                                             "16:9", "1:1", "9:16", "4:5" -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
                                             else -> AspectRatioFrameLayout.RESIZE_MODE_FIT
@@ -3463,23 +4437,24 @@ fun VideoEditorScreen(
                                     )
                             )
 
+                            val fxVisibleForPreview = multitrackState.isTrackVisible(com.example.engine.TimelineTrackIds.EFFECTS) && isActiveClipEffectInWindow
                             // 100% Real-Time Shaders, 11-Channel Adjustments, SERP Filter Intensity, CapCut FX & AI HUD Overlay
                             com.example.ui.components.LiveVideoEffectsOverlay(
-                                selectedFilter = selectedFilter,
-                                filterIntensity = filterIntensity,
-                                adjBrightness = adjBrightness,
-                                adjContrast = adjContrast,
-                                adjSaturation = adjSaturation,
-                                adjWarmth = adjWarmth,
-                                adjTint = adjTint,
-                                adjHighlights = adjHighlights,
-                                adjShadows = adjShadows,
-                                adjFade = adjFade,
-                                adjVignette = adjVignette,
-                                adjGrain = adjGrain,
-                                compareOriginal = compareOriginal,
-                                selectedCapCutFx = selectedCapCutFx,
-                                selectedClipAnimation = selectedClipAnimation,
+                                selectedFilter = if (fxVisibleForPreview) selectedFilter else "Normal",
+                                filterIntensity = if (fxVisibleForPreview) filterIntensity else 0f,
+                                adjBrightness = if (fxVisibleForPreview) adjBrightness else 0f,
+                                adjContrast = if (fxVisibleForPreview) adjContrast else 0f,
+                                adjSaturation = if (fxVisibleForPreview) adjSaturation else 0f,
+                                adjWarmth = if (fxVisibleForPreview) adjWarmth else 0f,
+                                adjTint = if (fxVisibleForPreview) adjTint else 0f,
+                                adjHighlights = if (fxVisibleForPreview) adjHighlights else 0f,
+                                adjShadows = if (fxVisibleForPreview) adjShadows else 0f,
+                                adjFade = if (fxVisibleForPreview) adjFade else 0f,
+                                adjVignette = if (fxVisibleForPreview) adjVignette else 0f,
+                                adjGrain = if (fxVisibleForPreview) adjGrain else 0f,
+                                compareOriginal = compareOriginal || !fxVisibleForPreview,
+                                selectedCapCutFx = if (fxVisibleForPreview) selectedCapCutFx else "None",
+                                selectedClipAnimation = if (fxVisibleForPreview) selectedClipAnimation else "None",
                                 bgRemoverConfig = bgRemoverConfig,
                                 isStabilizationEnabled = isStabilizationEnabled,
                                 isHdEnhancementEnabled = isHdEnhancementEnabled,
@@ -3489,6 +4464,18 @@ fun VideoEditorScreen(
                                 tiktokWatermarkConfig = tiktokWatermarkConfig,
                                 spatial3DConfig = spatial3DConfig,
                                 hollywoodLutConfig = hollywoodLutConfig,
+                                showHudOverlay = showPreviewGuides,
+                                modifier = Modifier.fillMaxSize()
+                            )
+
+                            // Live Stage 6 Video Transitions & Boundary Fades Overlay
+                            com.example.ui.components.LiveTransitionPreviewOverlay(
+                                videoUri = activeVideoUri,
+                                v1Layout = v1Layout,
+                                currentTimelineMs = currentTimelineMs,
+                                forcedPreviewJunctionIndex = if (isPreviewingTransition) selectedTransitionJunctionIndex else null,
+                                forcedPreviewProgress = if (isPreviewingTransition) transitionPreviewProgress else null,
+                                forcedPreviewTransition = if (isPreviewingTransition) transitionDraft else null,
                                 modifier = Modifier.fillMaxSize()
                             )
 
@@ -3507,27 +4494,58 @@ fun VideoEditorScreen(
                                 )
                             }
 
-                            val activePipBmp = pipOverlayBitmap
-                            if (activePipBmp != null) {
-                                Box(
-                                    modifier = Modifier
-                                        .align(Alignment.BottomEnd)
-                                        .padding(12.dp)
-                                        .fillMaxWidth(0.30f)
-                                        .aspectRatio(
-                                            (activePipBmp.width.toFloat() / activePipBmp.height.coerceAtLeast(1).toFloat())
-                                                .coerceIn(0.6f, 1.8f)
+                            val v2TrackVisible = multitrackState.isTrackVisible(com.example.engine.TimelineTrackIds.V2_OVERLAY)
+                            if (multitrackState.overlayClips.isNotEmpty()) {
+                                com.example.ui.components.LiveVideoPipOverlayLayer(
+                                    overlays = multitrackState.overlayClips,
+                                    selectedOverlayId = selectedOverlayClipId,
+                                    currentTimelineMs = currentTimelineMs,
+                                    isMainPlayerPlaying = isPlayerPlaying,
+                                    isVisible = v2TrackVisible,
+                                    onSelectOverlay = { ovId ->
+                                        selectedOverlayClipId = ovId
+                                        multitrackState = multitrackState.copy(
+                                            selectedTrackId = com.example.engine.TimelineTrackIds.V2_OVERLAY,
+                                            selectedItemId = ovId
                                         )
-                                        .clip(RoundedCornerShape(10.dp))
-                                        .border(1.5.dp, Color.White.copy(alpha = 0.85f), RoundedCornerShape(10.dp))
-                                        .testTag("pip_preview_overlay")
-                                ) {
-                                    Image(
-                                        bitmap = activePipBmp.asImageBitmap(),
-                                        contentDescription = "Picture-in-picture overlay",
-                                        contentScale = ContentScale.Crop,
-                                        modifier = Modifier.fillMaxSize()
-                                    )
+                                        activeTool = "overlay"
+                                    },
+                                    onDragOverlayPosition = { ovId, nx, ny ->
+                                        multitrackState = multitrackState.copy(
+                                            overlayClips = multitrackState.overlayClips.map { ov ->
+                                                if (ov.id != ovId) ov else ov.copy(
+                                                    anchorX = nx,
+                                                    anchorY = ny,
+                                                    cornerPreset = "Custom"
+                                                )
+                                            }
+                                        )
+                                    },
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            } else {
+                                val activePipBmp = pipOverlayBitmap
+                                if (activePipBmp != null && v2TrackVisible) {
+                                    Box(
+                                        modifier = Modifier
+                                            .align(Alignment.BottomEnd)
+                                            .padding(12.dp)
+                                            .fillMaxWidth(0.30f)
+                                            .aspectRatio(
+                                                (activePipBmp.width.toFloat() / activePipBmp.height.coerceAtLeast(1).toFloat())
+                                                    .coerceIn(0.6f, 1.8f)
+                                            )
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .border(1.5.dp, Color.White.copy(alpha = 0.85f), RoundedCornerShape(10.dp))
+                                            .testTag("pip_preview_overlay")
+                                    ) {
+                                        Image(
+                                            bitmap = activePipBmp.asImageBitmap(),
+                                            contentDescription = "Picture-in-picture overlay",
+                                            contentScale = ContentScale.Crop,
+                                            modifier = Modifier.fillMaxSize()
+                                        )
+                                    }
                                 }
                             }
 
@@ -3696,9 +4714,38 @@ fun VideoEditorScreen(
                             }
                         }
 
-                        // Real-Time Text / Sticker / Keyframe Animation Overlay Preview over Video
-                        val displayText = if (overlayText.isNotBlank() && stickerEmoji.isNotBlank()) "$overlayText $stickerEmoji" else (overlayText.ifBlank { stickerEmoji })
-                        if (displayText.isNotBlank()) {
+                        // Real-Time Multi-Layer Text Overlay Preview over Video (with legacy single-text fallback)
+                        val textTrackVisible = multitrackState.isTrackVisible(com.example.engine.TimelineTrackIds.TEXT)
+                        if (multitrackState.textClips.isNotEmpty()) {
+                            com.example.ui.components.LiveMultiTextOverlay(
+                                layers = multitrackState.textClips,
+                                selectedLayerId = selectedTextLayerId,
+                                currentTimelineMs = currentTimelineMs,
+                                isVisible = textTrackVisible,
+                                onSelectLayer = { layerId ->
+                                    selectedTextLayerId = layerId
+                                    multitrackState = multitrackState.copy(
+                                        selectedTrackId = com.example.engine.TimelineTrackIds.TEXT,
+                                        selectedItemId = layerId
+                                    )
+                                    activeTool = "text"
+                                },
+                                onDragLayerPosition = { layerId, nx, ny ->
+                                    multitrackState = multitrackState.copy(
+                                        textClips = multitrackState.textClips.map { l ->
+                                            if (l.id != layerId) l else l.copy(positionX = nx, positionY = ny)
+                                        }
+                                    )
+                                },
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
+                        val displayText = if (multitrackState.textClips.isEmpty()) {
+                            if (overlayText.isNotBlank() && stickerEmoji.isNotBlank()) "$overlayText $stickerEmoji" else (overlayText.ifBlank { stickerEmoji })
+                        } else {
+                            stickerEmoji
+                        }
+                        if (displayText.isNotBlank() && textTrackVisible) {
                             val liveAlignment = when (overlayPosition) {
                                 "Top" -> Alignment.TopCenter
                                 "Bottom" -> Alignment.BottomCenter
@@ -3757,7 +4804,7 @@ fun VideoEditorScreen(
                             captions = captions.toList(),
                             currentPlayheadMs = currentPlayheadMs,
                             style = captionStyle,
-                            showCaptions = showCaptions
+                            showCaptions = showCaptions && multitrackState.isTrackVisible(com.example.engine.TimelineTrackIds.CAPTIONS)
                         )
 
                         // Live Synchronized Video Sketch / Sketchware Overlay (3-second duration)
@@ -3793,34 +4840,76 @@ fun VideoEditorScreen(
                             )
                         }
 
-                        // Floating AI Director Pill Button on Top-Right of Player
-                        Surface(
-                            onClick = { showAiDirectorModal = true },
-                            modifier = Modifier
-                                .align(Alignment.TopEnd)
-                                .padding(10.dp)
-                                .testTag("player_ai_director_floating_btn"),
-                            shape = RoundedCornerShape(16.dp),
-                            color = Color.Black.copy(alpha = 0.75f),
-                            border = androidx.compose.foundation.BorderStroke(1.dp, RadiantPink)
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        // Minimal StoryForge preview control strip (Play/Pause, time, optional guides toggle, fullscreen)
+                        val hidePreviewStripForGesture = !isFullscreenPreview &&
+                            (activeTool == "sketch" || activeTool == "crop" || activeTool == "object_removal")
+                        if (!hidePreviewStripForGesture) {
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.BottomCenter)
+                                    .fillMaxWidth()
+                                    .background(
+                                        androidx.compose.ui.graphics.Brush.verticalGradient(
+                                            colors = listOf(Color.Transparent, Color.Black.copy(alpha = 0.72f))
+                                        )
+                                    )
+                                    .padding(horizontal = 4.dp, vertical = 2.dp)
                             ) {
-                                Icon(
-                                    imageVector = Icons.Default.AutoAwesome,
-                                    contentDescription = null,
-                                    tint = RadiantPink,
-                                    modifier = Modifier.size(14.dp)
-                                )
-                                Text(
-                                    text = "AI Director ✨",
-                                    color = Color.White,
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Bold
-                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        IconButton(
+                                            onClick = {
+                                                if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
+                                            },
+                                            modifier = Modifier.testTag("preview_play_pause_btn")
+                                        ) {
+                                            Icon(
+                                                imageVector = if (isPlayerPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                                                contentDescription = if (isPlayerPlaying) "Pause preview" else "Play preview",
+                                                tint = Color.White,
+                                                modifier = Modifier.size(20.dp)
+                                            )
+                                        }
+                                        Text(
+                                            text = "${formatSeconds((currentPlayheadMs / 1000f).coerceAtLeast(0f))} / ${formatSeconds((videoDurationMs / 1000f).coerceAtLeast(1f))}",
+                                            color = Color.White.copy(alpha = 0.92f),
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            maxLines = 1
+                                        )
+                                    }
+
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        if (hasPreviewGuideOverlays) {
+                                            IconButton(
+                                                onClick = { showPreviewGuides = !showPreviewGuides },
+                                                modifier = Modifier.testTag("preview_guides_toggle_btn")
+                                            ) {
+                                                Icon(
+                                                    imageVector = if (showPreviewGuides) Icons.Default.Visibility else Icons.Default.VisibilityOff,
+                                                    contentDescription = if (showPreviewGuides) "Hide FX guides" else "Show FX guides",
+                                                    tint = if (showPreviewGuides) CyanGlow else Color.White.copy(alpha = 0.85f),
+                                                    modifier = Modifier.size(18.dp)
+                                                )
+                                            }
+                                        }
+                                        IconButton(
+                                            onClick = { isFullscreenPreview = !isFullscreenPreview },
+                                            modifier = Modifier.testTag("preview_fullscreen_toggle_btn")
+                                        ) {
+                                            Icon(
+                                                imageVector = if (isFullscreenPreview) Icons.Default.FullscreenExit else Icons.Default.Fullscreen,
+                                                contentDescription = if (isFullscreenPreview) "Exit full-screen preview" else "Full-screen preview",
+                                                tint = Color.White,
+                                                modifier = Modifier.size(20.dp)
+                                            )
+                                        }
+                                    }
+                                }
                             }
                         }
                     } else {
@@ -3828,41 +4917,55 @@ fun VideoEditorScreen(
                             modifier = Modifier
                                 .fillMaxSize()
                                 .verticalScroll(rememberScrollState())
-                                .padding(12.dp)
+                                .padding(16.dp)
                                 .testTag("video_preview_empty_state"),
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.Center
                         ) {
                             Icon(
                                 imageVector = Icons.Default.Movie,
-                                contentDescription = null,
-                                tint = TextMuted,
-                                modifier = Modifier.size(48.dp)
+                                contentDescription = "No video loaded",
+                                tint = CyanGlow.copy(alpha = 0.7f),
+                                modifier = Modifier.size(44.dp)
                             )
                             Spacer(modifier = Modifier.height(10.dp))
                             Text(
-                                text = "No Video Selected",
-                                color = TextSecondary,
+                                text = "No Video Loaded",
+                                color = TextPrimary,
                                 fontSize = 15.sp,
                                 fontWeight = FontWeight.SemiBold
                             )
-                            Spacer(modifier = Modifier.height(10.dp))
-                            Button(
-                                onClick = { showAiDirectorModal = true },
-                                shape = RoundedCornerShape(16.dp),
-                                colors = ButtonDefaults.buttonColors(containerColor = RadiantPink, contentColor = Color.White)
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(
+                                text = "Import a clip to start editing in StoryForge.",
+                                color = TextSecondary,
+                                fontSize = 12.sp
+                            )
+                            Spacer(modifier = Modifier.height(12.dp))
+                            OutlinedButton(
+                                onClick = { relinkVideoLauncher.launch(arrayOf("video/*")) },
+                                shape = RoundedCornerShape(12.dp),
+                                border = androidx.compose.foundation.BorderStroke(1.dp, CyanGlow.copy(alpha = 0.55f)),
+                                colors = ButtonDefaults.outlinedButtonColors(contentColor = CyanGlow),
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("empty_state_choose_media_btn")
                             ) {
-                                Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(modifier = Modifier.width(6.dp))
-                                Text("AI Director ✨", fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                                Text("Choose Media", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                             }
                         }
                     }
                 }
             }
+                }
+            }
 
-            Spacer(modifier = Modifier.height(2.dp))
-
+            val controlsPane = remember {
+                movableContentOf {
+            val showTimelineScrubber = currentShowTimelineScrubber
+            val maxToolPanelHeight = currentMaxToolPanelHeight
             // Master Timeline Scrubber with Playhead & Keyframe Diamond Markers
             if (showTimelineScrubber) {
                 GlassCard(
@@ -4031,28 +5134,348 @@ fun VideoEditorScreen(
                             }
                         }
 
-                        // Timeline Scrubber Slider with Diamond Markers
+                        // Canonical Stage 4 SERP Pro Multitrack Timeline (replaces slider-only scrubber)
+                        val timelinePlayheadMs = com.example.engine.MultitrackTimelineEngine.sourceToTimelineMs(
+                            segments = clipSegments.toList(),
+                            activeSegmentId = activeClipSegmentId,
+                            sourceMs = currentPlayheadMs
+                        )
+                        com.example.ui.components.SerpMultitrackTimeline(
+                            segments = clipSegments.toList(),
+                            activeSegmentId = activeClipSegmentId,
+                            playheadTimelineMs = timelinePlayheadMs,
+                            sourceVideoDurationMs = videoDurationMs,
+                            timelineState = multitrackState,
+                            audioTracks = activeAudioStudio.tracks,
+                            musicTitle = musicTitle,
+                            musicDurationMs = 0L,
+                            waveform = activeSmartCut.summary?.waveform.orEmpty(),
+                            captions = captions.map {
+                                com.example.ui.components.TimelineCaptionSpan(it.id, it.text, it.startMs, it.endMs)
+                            },
+                            showCaptions = showCaptions,
+                            selectedCapCutFx = selectedCapCutFx,
+                            hasActiveGlobalGrade = activeColorGrading.hasActiveGrading(),
+                            onSeekTimelineMs = { targetTimelineMs ->
+                                val resolved = com.example.engine.MultitrackTimelineEngine.resolveSegmentAtTimelineMs(
+                                    clipSegments.toList(), targetTimelineMs
+                                )
+                                if (resolved != null) {
+                                    if (resolved.segment.id != activeClipSegmentId) {
+                                        selectClipSegment(resolved.segment)
+                                    }
+                                    exoPlayer.seekTo(resolved.sourcePositionMs)
+                                    currentPlayheadMs = resolved.sourcePositionMs
+                                } else {
+                                    exoPlayer.seekTo(targetTimelineMs)
+                                    currentPlayheadMs = targetTimelineMs
+                                }
+                            },
+                            onSelectSegment = { seg -> selectClipSegment(seg) },
+                            onTrimSegmentLeft = { segId, deltaMs ->
+                                pushStateSnapshot()
+                                val base = if (clipSegments.isEmpty()) {
+                                    listOf(
+                                        com.example.domain.model.ProjectCutItem(
+                                            id = "clip_0",
+                                            startMs = (startTimeSec * 1000L).toLong(),
+                                            endMs = (endTimeSec * 1000L).toLong().coerceAtLeast(1000L),
+                                            label = "Clip 1",
+                                            colorGrading = activeColorGrading
+                                        )
+                                    )
+                                } else clipSegments.toList()
+                                val updated = com.example.engine.MultitrackTimelineEngine.trimSegmentLeft(base, segId, deltaMs)
+                                clipSegments.clear()
+                                clipSegments.addAll(updated)
+                                startTimeSec = updated.minOf { it.startMs } / 1000f
+                                endTimeSec = updated.maxOf { it.endMs } / 1000f
+                                updated.firstOrNull { it.id == segId }?.let { trimmed ->
+                                    if (currentPlayheadMs < trimmed.startMs) {
+                                        exoPlayer.seekTo(trimmed.startMs)
+                                        currentPlayheadMs = trimmed.startMs
+                                    }
+                                }
+                            },
+                            onTrimSegmentRight = { segId, deltaMs ->
+                                pushStateSnapshot()
+                                val base = if (clipSegments.isEmpty()) {
+                                    listOf(
+                                        com.example.domain.model.ProjectCutItem(
+                                            id = "clip_0",
+                                            startMs = (startTimeSec * 1000L).toLong(),
+                                            endMs = (endTimeSec * 1000L).toLong().coerceAtLeast(1000L),
+                                            label = "Clip 1",
+                                            colorGrading = activeColorGrading
+                                        )
+                                    )
+                                } else clipSegments.toList()
+                                val updated = com.example.engine.MultitrackTimelineEngine.trimSegmentRight(
+                                    base, segId, deltaMs, videoDurationMs.coerceAtLeast(1000L)
+                                )
+                                clipSegments.clear()
+                                clipSegments.addAll(updated)
+                                startTimeSec = updated.minOf { it.startMs } / 1000f
+                                endTimeSec = updated.maxOf { it.endMs } / 1000f
+                                updated.firstOrNull { it.id == segId }?.let { trimmed ->
+                                    if (currentPlayheadMs > trimmed.endMs) {
+                                        exoPlayer.seekTo(trimmed.endMs)
+                                        currentPlayheadMs = trimmed.endMs
+                                    }
+                                }
+                            },
+                            onReorderSegment = { fromIdx, toIdx ->
+                                pushStateSnapshot()
+                                syncActiveClipSegmentProperties()
+                                val reordered = com.example.engine.MultitrackTimelineEngine.reorderSegments(
+                                    clipSegments.toList(), fromIdx, toIdx
+                                )
+                                clipSegments.clear()
+                                clipSegments.addAll(reordered)
+                                Toast.makeText(context, "Reordered clips on V1 timeline", Toast.LENGTH_SHORT).show()
+                            },
+                            onSplitAtPlayhead = { performSplitAtPlayhead() },
+                            onRequestDeleteSelected = {
+                                val trackId = multitrackState.selectedTrackId
+                                val itemId = multitrackState.selectedItemId.ifBlank { activeClipSegmentId }
+                                when (trackId) {
+                                    com.example.engine.TimelineTrackIds.V1_MAIN -> {
+                                        if (clipSegments.size <= 1) {
+                                            Toast.makeText(context, "Cannot delete the only video clip on V1", Toast.LENGTH_SHORT).show()
+                                        } else {
+                                            val label = clipSegments.firstOrNull { it.id == itemId }?.label ?: "selected clip"
+                                            pendingTimelineDeleteLabel = label
+                                            pendingTimelineDeleteTarget = trackId to itemId
+                                        }
+                                    }
+                                    com.example.engine.TimelineTrackIds.V2_OVERLAY -> {
+                                        val label = multitrackState.overlayClips.firstOrNull { it.id == itemId }?.label ?: "overlay clip"
+                                        pendingTimelineDeleteLabel = label
+                                        pendingTimelineDeleteTarget = trackId to itemId
+                                    }
+                                    com.example.engine.TimelineTrackIds.TEXT -> {
+                                        val label = multitrackState.textClips.firstOrNull { it.id == itemId }?.text?.take(20) ?: "text clip"
+                                        pendingTimelineDeleteLabel = label
+                                        pendingTimelineDeleteTarget = trackId to itemId
+                                    }
+                                    com.example.engine.TimelineTrackIds.A2_MUSIC,
+                                    com.example.engine.TimelineTrackIds.A3_VOICEOVER,
+                                    com.example.engine.TimelineTrackIds.A4_SFX -> {
+                                        val label = activeAudioStudio.tracks.flatMap { it.clips }
+                                            .firstOrNull { it.id == itemId }?.title ?: "audio clip"
+                                        pendingTimelineDeleteLabel = label
+                                        pendingTimelineDeleteTarget = trackId to itemId
+                                    }
+                                    else -> {
+                                        Toast.makeText(context, "Select a clip on V1, V2, A2-A4, or Text to delete", Toast.LENGTH_SHORT).show()
+                                    }
+                                }
+                            },
+                            onTimelineStateChange = { next ->
+                                multitrackState = next
+                            },
+                            onAddOverlayClick = {
+                                activeTool = "overlay"
+                            },
+                            onAddTextClick = {
+                                pushStateSnapshot()
+                                val timelinePos = com.example.engine.MultitrackTimelineEngine.sourceToTimelineMs(
+                                    clipSegments.toList(), activeClipSegmentId, currentPlayheadMs
+                                ).coerceAtLeast(0L)
+                                val maxDur = v1Layout.totalDurationMs.coerceAtLeast(videoDurationMs).coerceAtLeast(timelinePos + 1000L)
+                                val end = (timelinePos + 3000L).coerceAtMost(maxDur)
+                                val newText = com.example.domain.model.ProjectTextOverlay(
+                                    id = "txt_${System.currentTimeMillis().toString().takeLast(6)}",
+                                    text = "New Title",
+                                    startMs = timelinePos,
+                                    endMs = end,
+                                    fontName = overlayFontSize,
+                                    fontStyle = overlayFontStyle,
+                                    colorHex = String.format("#%06X", (0xFFFFFF and overlayColor.toArgb())),
+                                    zOrder = multitrackState.textClips.size
+                                )
+                                multitrackState = multitrackState.copy(
+                                    textClips = multitrackState.textClips + newText,
+                                    selectedTrackId = com.example.engine.TimelineTrackIds.TEXT,
+                                    selectedItemId = newText.id
+                                )
+                                selectedTextLayerId = newText.id
+                                activeTool = "text"
+                            },
+                            onMoveTextClip = { clipId, newStartMs ->
+                                pushStateSnapshot()
+                                multitrackState = multitrackState.copy(
+                                    textClips = com.example.engine.MultitrackTimelineEngine.moveTextClip(
+                                        multitrackState.textClips, clipId, newStartMs, videoDurationMs.coerceAtLeast(1000L)
+                                    )
+                                )
+                            },
+                            onTrimTextClip = { clipId, newStartMs, newEndMs ->
+                                pushStateSnapshot()
+                                multitrackState = multitrackState.copy(
+                                    textClips = com.example.engine.MultitrackTimelineEngine.trimTextClip(
+                                        multitrackState.textClips, clipId, newStartMs, newEndMs, videoDurationMs.coerceAtLeast(1000L)
+                                    )
+                                )
+                            },
+                            onSelectTextClip = { tClip ->
+                                overlayText = tClip.text
+                                selectedTextLayerId = tClip.id
+                                multitrackState = multitrackState.copy(
+                                    selectedTrackId = com.example.engine.TimelineTrackIds.TEXT,
+                                    selectedItemId = tClip.id
+                                )
+                                val resolved = com.example.engine.MultitrackTimelineEngine.resolveSegmentAtTimelineMs(
+                                    clipSegments.toList(), tClip.startMs
+                                )
+                                if (resolved != null) {
+                                    if (resolved.segment.id != activeClipSegmentId) selectClipSegment(resolved.segment)
+                                    exoPlayer.seekTo(resolved.sourcePositionMs)
+                                    currentPlayheadMs = resolved.sourcePositionMs
+                                } else {
+                                    exoPlayer.seekTo(tClip.startMs)
+                                    currentPlayheadMs = tClip.startMs
+                                }
+                                activeTool = "text"
+                            },
+                            onTransitionBadgeClick = { junctionIdx ->
+                                selectedTransitionJunctionIndex = junctionIdx
+                                val existing = clipSegments.getOrNull(junctionIdx)?.transitionToNext
+                                transitionDraft = existing?.copy() ?: com.example.domain.model.ClipTransitionConfig(
+                                    type = com.example.domain.model.ClipTransitionConfig.TYPE_CROSS_DISSOLVE,
+                                    durationMs = 800L,
+                                    enabled = true
+                                )
+                                activeTool = "transitions"
+                            },
+                            onMoveOverlayClip = { clipId, newStartMs ->
+                                pushStateSnapshot()
+                                multitrackState = multitrackState.copy(
+                                    overlayClips = com.example.engine.MultitrackTimelineEngine.moveOverlayClip(
+                                        multitrackState.overlayClips, clipId, newStartMs, videoDurationMs.coerceAtLeast(1000L)
+                                    )
+                                )
+                            },
+                            onTrimOverlayClip = { clipId, dStart, dEnd ->
+                                pushStateSnapshot()
+                                multitrackState = multitrackState.copy(
+                                    overlayClips = com.example.engine.MultitrackTimelineEngine.trimOverlayClip(
+                                        multitrackState.overlayClips, clipId, dStart, dEnd, videoDurationMs.coerceAtLeast(1000L)
+                                    )
+                                )
+                            },
+                            onSelectAudioClip = { _, clip ->
+                                exoPlayer.seekTo(clip.timelineStartMs.coerceAtLeast(0L))
+                                currentPlayheadMs = clip.timelineStartMs.coerceAtLeast(0L)
+                                if (audioStudioBeforeOpen == null) {
+                                    audioStudioBeforeOpen = activeAudioStudio.copy(tracks = activeAudioStudio.tracks.toList())
+                                }
+                                activeAudioStudio = com.example.engine.AudioTimelineCoordinator.ensureOriginalVideoTrack(
+                                    activeAudioStudio,
+                                    videoDurationMs.coerceAtLeast(1000L)
+                                )
+                                activeTool = "audio_studio"
+                            },
+                            onTrimAudioClip = { trackId, clipId, dStart, dEnd ->
+                                pushStateSnapshot()
+                                val nextTracks = activeAudioStudio.tracks.map { t ->
+                                    if (t.id != trackId) t
+                                    else t.copy(clips = t.clips.map { c ->
+                                        if (c.id != clipId) c
+                                        else com.example.engine.MultitrackTimelineEngine.trimAudioClip(c, dStart, dEnd)
+                                    })
+                                }
+                                activeAudioStudio = activeAudioStudio.copy(tracks = nextTracks)
+                                syncActiveClipSegmentProperties()
+                            },
+                            onCaptionClick = { cap ->
+                                exoPlayer.seekTo(cap.startMs)
+                                currentPlayheadMs = cap.startMs
+                            },
+                            onOpenColorGradingForClip = { seg ->
+                                selectClipSegment(seg)
+                                colorGradingBeforeOpen = activeColorGrading
+                                activeTool = "color_grading"
+                            },
+                            onAddAudioClick = { trackType ->
+                                pendingAudioAddTrackType = trackType
+                                audioPickerLauncher.launch(arrayOf("audio/*"))
+                            },
+                            onMoveAudioClip = { trackId, clipId, newTimelineStartMs ->
+                                pushStateSnapshot()
+                                val nextTracks = activeAudioStudio.tracks.map { t ->
+                                    if (t.id != trackId) t
+                                    else t.copy(clips = t.clips.map { c ->
+                                        if (c.id != clipId) c
+                                        else c.copy(timelineStartMs = newTimelineStartMs.coerceAtLeast(0L))
+                                    })
+                                }
+                                activeAudioStudio = activeAudioStudio.copy(tracks = nextTracks)
+                                syncActiveClipSegmentProperties()
+                            }
+                        )
+
+                        // Explicit confirmation dialog before deleting any clip (zero accidental deletes)
+                        pendingTimelineDeleteTarget?.let { (delTrack, delId) ->
+                            AlertDialog(
+                                onDismissRequest = { pendingTimelineDeleteTarget = null },
+                                title = { Text("Delete Clip?") },
+                                text = { Text("Remove \"$pendingTimelineDeleteLabel\" from the timeline? You can undo this action.") },
+                                confirmButton = {
+                                    TextButton(
+                                        onClick = {
+                                            pushStateSnapshot()
+                                            when (delTrack) {
+                                                com.example.engine.TimelineTrackIds.V1_MAIN -> {
+                                                    com.example.engine.MultitrackTimelineEngine.deleteSegmentSafe(clipSegments.toList(), delId)?.let { remaining ->
+                                                        clipSegments.clear()
+                                                        clipSegments.addAll(remaining)
+                                                        selectClipSegment(remaining.first())
+                                                    }
+                                                }
+                                                com.example.engine.TimelineTrackIds.V2_OVERLAY -> {
+                                                    multitrackState = multitrackState.copy(
+                                                        overlayClips = multitrackState.overlayClips.filterNot { it.id == delId },
+                                                        selectedItemId = ""
+                                                    )
+                                                }
+                                                com.example.engine.TimelineTrackIds.TEXT -> {
+                                                    multitrackState = multitrackState.copy(
+                                                        textClips = multitrackState.textClips.filterNot { it.id == delId },
+                                                        selectedItemId = ""
+                                                    )
+                                                }
+                                                com.example.engine.TimelineTrackIds.A2_MUSIC,
+                                                com.example.engine.TimelineTrackIds.A3_VOICEOVER,
+                                                com.example.engine.TimelineTrackIds.A4_SFX -> {
+                                                    val nextTracks = activeAudioStudio.tracks.map { t ->
+                                                        t.copy(clips = t.clips.filterNot { it.id == delId })
+                                                    }.filter { it.type == com.example.engine.AudioTrackType.ORIGINAL_VIDEO || it.clips.isNotEmpty() }
+                                                    activeAudioStudio = activeAudioStudio.copy(tracks = nextTracks)
+                                                    syncActiveClipSegmentProperties()
+                                                    multitrackState = multitrackState.copy(selectedItemId = "")
+                                                }
+                                            }
+                                            pendingTimelineDeleteTarget = null
+                                        }
+                                    ) {
+                                        Text("Delete", color = MaterialTheme.colorScheme.error)
+                                    }
+                                },
+                                dismissButton = {
+                                    TextButton(onClick = { pendingTimelineDeleteTarget = null }) {
+                                        Text("Cancel")
+                                    }
+                                }
+                            )
+                        }
+
+                        // Keyframe Diamond Jump Strip (preserved from existing editor)
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(top = 1.dp)
                         ) {
-                            Slider(
-                                value = currentPlayheadMs.toFloat().coerceIn(0f, videoDurationMs.toFloat().coerceAtLeast(1000f)),
-                                onValueChange = { newMs ->
-                                    exoPlayer.seekTo(newMs.toLong())
-                                    currentPlayheadMs = newMs.toLong()
-                                },
-                                valueRange = 0f..videoDurationMs.toFloat().coerceAtLeast(1000f),
-                                colors = SliderDefaults.colors(
-                                    thumbColor = cyanAccent,
-                                    activeTrackColor = cyanAccent,
-                                    inactiveTrackColor = CharcoalSurface
-                                ),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .testTag("timeline_scrubber_slider")
-                            )
 
                             // Diamond Markers Overlay on Slider Track
                             if (keyframes.isNotEmpty() && videoDurationMs > 0) {
@@ -5400,36 +6823,48 @@ fun VideoEditorScreen(
                                     tracks = activeAudioStudio.tracks.toList()
                                 )
                             }
+                            activeAudioStudio = com.example.engine.AudioTimelineCoordinator.ensureOriginalVideoTrack(
+                                activeAudioStudio,
+                                (segEndMs - segStartMs).coerceAtLeast(1000L)
+                            )
                         }
 
                         com.example.ui.components.SerpAudioStudioPanel(
                             config = activeAudioStudio,
                             currentPlayheadMs = currentPlayheadMs,
-                            totalDurationMs = segEndMs - segStartMs,
-                            waveform = emptyList(),
+                            totalDurationMs = (segEndMs - segStartMs).coerceAtLeast(videoDurationMs.coerceAtLeast(1000L)),
+                            waveform = activeSmartCut.summary?.waveform.orEmpty(),
                             maxPanelHeight = maxToolPanelHeight,
-                            onConfigChange = { updated -> activeAudioStudio = updated },
-                            onSeek = { targetMs -> exoPlayer.seekTo(targetMs.coerceIn(segStartMs, segEndMs)) },
+                            selectedClipId = multitrackState.selectedItemId,
+                            onConfigChange = { updated ->
+                                activeAudioStudio = updated
+                                syncActiveClipSegmentProperties()
+                            },
+                            onSeek = { targetMs ->
+                                val clamped = targetMs.coerceIn(0L, videoDurationMs.coerceAtLeast(1000L))
+                                exoPlayer.seekTo(clamped)
+                                currentPlayheadMs = clamped
+                            },
                             onAddTrack = { trackType ->
-                                val name = when (trackType) {
-                                    com.example.engine.AudioTrackType.BACKGROUND_MUSIC -> "Background Track #${activeAudioStudio.tracks.size + 1}"
-                                    com.example.engine.AudioTrackType.SOUND_EFFECT -> "SFX Track #${activeAudioStudio.tracks.size + 1}"
-                                    com.example.engine.AudioTrackType.VOICEOVER -> "Voiceover #${activeAudioStudio.tracks.size + 1}"
-                                    else -> "Audio Track #${activeAudioStudio.tracks.size + 1}"
-                                }
-                                val newTrack = com.example.engine.AudioTrackItem(
-                                    name = name,
-                                    type = trackType,
-                                    clips = listOf(
-                                        com.example.engine.AudioClipItem(
-                                            title = name,
-                                            sourceStartMs = 0L,
-                                            sourceEndMs = segEndMs - segStartMs,
-                                            timelineStartMs = 0L
-                                        )
-                                    )
+                                pendingAudioAddTrackType = trackType
+                                audioPickerLauncher.launch(arrayOf("audio/*"))
+                            },
+                            onSelectClip = { trackId, clip ->
+                                val trkType = activeAudioStudio.tracks.firstOrNull { it.id == trackId }?.type
+                                    ?: com.example.engine.AudioTrackType.BACKGROUND_MUSIC
+                                multitrackState = multitrackState.copy(
+                                    selectedTrackId = com.example.engine.AudioTimelineCoordinator.trackIdFor(trkType),
+                                    selectedItemId = clip.id
                                 )
-                                activeAudioStudio = activeAudioStudio.copy(tracks = activeAudioStudio.tracks + newTrack)
+                            },
+                            onSplitSelectedClip = { trackId, clipId ->
+                                val trkType = activeAudioStudio.tracks.firstOrNull { it.id == trackId }?.type
+                                    ?: com.example.engine.AudioTrackType.BACKGROUND_MUSIC
+                                multitrackState = multitrackState.copy(
+                                    selectedTrackId = com.example.engine.AudioTimelineCoordinator.trackIdFor(trkType),
+                                    selectedItemId = clipId
+                                )
+                                performSplitAtPlayhead()
                             },
                             onCancel = {
                                 audioStudioBeforeOpen?.let { prev ->
@@ -5449,6 +6884,52 @@ fun VideoEditorScreen(
                                 audioStudioBeforeOpen = null
                                 activeTool = null
                                 Toast.makeText(context, "SERP Pro Audio Studio settings applied.", Toast.LENGTH_SHORT).show()
+                            }
+                        )
+                    }
+
+                    "color_grading" -> {
+                        LaunchedEffect(activeTool) {
+                            if (colorGradingBeforeOpen == null) {
+                                colorGradingBeforeOpen = activeColorGrading
+                            }
+                        }
+
+                        com.example.ui.components.SerpColorGradingStudio(
+                            config = activeColorGrading,
+                            maxPanelHeight = maxToolPanelHeight,
+                            onCompareOriginalChanged = { comparing ->
+                                compareOriginal = comparing
+                            },
+                            onConfigChanged = { updated ->
+                                activeColorGrading = updated
+                                syncActiveClipSegmentProperties()
+                            },
+                            onResetAll = {
+                                pushStateSnapshot()
+                                activeColorGrading = com.example.engine.ColorGradingConfig()
+                                syncActiveClipSegmentProperties()
+                            },
+                            onCancel = {
+                                colorGradingBeforeOpen?.let { prev ->
+                                    activeColorGrading = prev
+                                    syncActiveClipSegmentProperties()
+                                }
+                                colorGradingBeforeOpen = null
+                                compareOriginal = false
+                                activeTool = null
+                            },
+                            onApply = {
+                                pushStateSnapshot()
+                                activeColorGrading = persistColorGradingSidecarIfDense(
+                                    activeColorGrading,
+                                    activeClipSegmentId.ifBlank { "clip_0" }
+                                )
+                                syncActiveClipSegmentProperties()
+                                colorGradingBeforeOpen = null
+                                compareOriginal = false
+                                activeTool = null
+                                Toast.makeText(context, "SERP Color Grading applied to clip.", Toast.LENGTH_SHORT).show()
                             }
                         )
                     }
@@ -5722,6 +7203,7 @@ fun VideoEditorScreen(
                                                 adjFade = 0f
                                                 adjVignette = 0f
                                                 adjGrain = 0f
+                                                syncActiveClipSegmentProperties()
                                             },
                                             modifier = Modifier.size(32.dp)
                                         ) {
@@ -5768,6 +7250,7 @@ fun VideoEditorScreen(
                                                         "Cyberpunk" -> { adjBrightness = 10f; adjContrast = 25f; adjWarmth = -15f; adjSaturation = 30f }
                                                         "Clean Vintage" -> { adjBrightness = 8f; adjContrast = -10f; adjWarmth = 12f; adjSaturation = -15f; adjFade = 20f }
                                                     }
+                                                    syncActiveClipSegmentProperties()
                                                 }
                                                 .padding(horizontal = 10.dp, vertical = 6.dp)
                                         ) {
@@ -5834,6 +7317,7 @@ fun VideoEditorScreen(
                                     Button(
                                         onClick = {
                                             pushStateSnapshot()
+                                            syncActiveClipSegmentProperties()
                                             activeTool = null
                                             Toast.makeText(context, "Color Adjustments Applied", Toast.LENGTH_SHORT).show()
                                         },
@@ -5851,7 +7335,9 @@ fun VideoEditorScreen(
                     }
 
                     "effects" -> {
-                        // CapCut Trending Video FX & Clip Animations
+                        // Per-Clip Video FX, Blur, Animations & Duration Window (isolated per clip segment)
+                        val activeClipLabel = clipSegments.firstOrNull { it.id == activeClipSegmentId }?.label ?: "Clip 1"
+                        val activeClipDurMs = (activeSegBounds.second - activeSegBounds.first).coerceAtLeast(300L)
                         GlassCard(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -5888,21 +7374,43 @@ fun VideoEditorScreen(
                                             )
                                         }
                                         Spacer(modifier = Modifier.width(8.dp))
-                                        Text(
-                                            text = "CapCut Pro Video FX & Animations",
-                                            color = TextPrimary,
-                                            fontSize = 15.sp,
-                                            fontWeight = FontWeight.Bold
-                                        )
+                                        Column {
+                                            Text(
+                                                text = "Per-Clip Effects ($activeClipLabel)",
+                                                color = TextPrimary,
+                                                fontSize = 15.sp,
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                            Text(
+                                                text = "Changes here apply only to $activeClipLabel",
+                                                color = TextMuted,
+                                                fontSize = 10.sp
+                                            )
+                                        }
                                     }
 
-                                    IconButton(
-                                        onClick = { activeTool = null },
-                                        modifier = Modifier
-                                            .size(32.dp)
-                                            .testTag("close_effects_button")
-                                    ) {
-                                        Icon(Icons.Default.Close, contentDescription = "Close", tint = TextSecondary, modifier = Modifier.size(18.dp))
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        IconButton(
+                                            onClick = {
+                                                pushStateSnapshot()
+                                                selectedCapCutFx = "None"
+                                                selectedClipAnimation = "None"
+                                                activeClipEffectsWindow = com.example.domain.model.ClipEffectsConfig()
+                                                syncActiveClipSegmentProperties()
+                                            },
+                                            modifier = Modifier.testTag("reset_effects_button")
+                                        ) {
+                                            Icon(Icons.Default.Refresh, contentDescription = "Reset clip effects", tint = TextMuted, modifier = Modifier.size(18.dp))
+                                        }
+                                        IconButton(
+                                            onClick = {
+                                                syncActiveClipSegmentProperties()
+                                                activeTool = null
+                                            },
+                                            modifier = Modifier.testTag("close_effects_button")
+                                        ) {
+                                            Icon(Icons.Default.Close, contentDescription = "Close", tint = TextSecondary, modifier = Modifier.size(18.dp))
+                                        }
                                     }
                                 }
 
@@ -5915,75 +7423,147 @@ fun VideoEditorScreen(
                                         .verticalScroll(rememberScrollState())
                                 ) {
 
-                                Text("Trending Video Effects", color = TextMuted, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
-                                Spacer(modifier = Modifier.height(6.dp))
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = "Enable Effects on $activeClipLabel",
+                                            color = TextSecondary,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                        androidx.compose.material3.Switch(
+                                            checked = activeClipEffectsWindow.enabled,
+                                            onCheckedChange = { enabled ->
+                                                pushStateSnapshot()
+                                                activeClipEffectsWindow = activeClipEffectsWindow.copy(enabled = enabled)
+                                                syncActiveClipSegmentProperties()
+                                            },
+                                            modifier = Modifier.testTag("clip_effects_enable_switch")
+                                        )
+                                    }
 
-                                val trendingFxList = listOf(
-                                    "None",
-                                    // --- Trending ---
-                                    "Flash Strobe", "Neon Outline", "Retro VHS Glitch", "Soft Dreamy Glow", "RGB Split", "Zoom Shake", "Cinema Grain 4K", "Vlog Vintage", "Cyberpunk Light",
-                                    // --- Glitch & Party ---
-                                    "Cyber Glitch", "Electro Strobe", "Matrix Digital", "Color Fringe", "Bad Signal", "Psychedelic Shimmer", "Acid Spill", "Mirror Reflection", "Pixel Blur", "Noise Over",
-                                    // --- Cinematic & Lighting ---
-                                    "Anamorphic Flare", "Sunlight Leak", "Dreamy Glow Pro", "Neon Halo", "Midnight Moonlight", "Vignette Dark", "Warm Sunfire", "S-Log Look", "Lomo Vignette", "HDR Super Bloom",
-                                    // --- Retro & Film ---
-                                    "Super 8 Vintage", "16mm Nostalgia", "Old Movie Dust", "Retro Polaroid", "Sepia Dream", "Muted Chrome", "Black & White Classic", "Film Burn Red", "Teal Orange Grade", "Classic Grain",
-                                    // --- Blur & Focus ---
-                                    "Dynamic Zoom", "Radial Spin", "Ghost Echo", "Soft Mist Focus", "Vertical Blur", "Horizontal Shake", "Motion Trail", "Edge Glow Blur", "Prism Refraction", "Depth Field Blur"
-                                )
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .horizontalScroll(rememberScrollState()),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    trendingFxList.forEach { fxName ->
-                                        val isSelected = selectedCapCutFx == fxName
-                                        Box(
-                                            modifier = Modifier
-                                                .clip(RoundedCornerShape(12.dp))
-                                                .background(if (isSelected) RadiantPink.copy(alpha = 0.3f) else CharcoalSurface)
-                                                .border(1.dp, if (isSelected) RadiantPink else GlassBorder, RoundedCornerShape(12.dp))
-                                                .clickable {
-                                                    pushStateSnapshot()
-                                                    selectedCapCutFx = fxName
-                                                }
-                                                .padding(horizontal = 12.dp, vertical = 8.dp)
-                                        ) {
-                                            Text(fxName, color = if (isSelected) RadiantPink else TextPrimary, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                    Spacer(modifier = Modifier.height(6.dp))
+
+                                    Text(
+                                        text = "Blur Intensity (${activeClipEffectsWindow.blurAmount.toInt()})",
+                                        color = TextMuted,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    Slider(
+                                        value = activeClipEffectsWindow.blurAmount.coerceIn(0f, 50f),
+                                        onValueChange = { blurVal ->
+                                            activeClipEffectsWindow = activeClipEffectsWindow.copy(blurAmount = blurVal)
+                                            syncActiveClipSegmentProperties()
+                                        },
+                                        valueRange = 0f..50f,
+                                        modifier = Modifier.fillMaxWidth().testTag("clip_effects_blur_slider")
+                                    )
+
+                                    val effStartSec = activeClipEffectsWindow.effectStartOffsetMs.coerceAtLeast(0L) / 1000f
+                                    val effEndMsResolved = if (activeClipEffectsWindow.effectEndOffsetMs < 0L) activeClipDurMs else activeClipEffectsWindow.effectEndOffsetMs.coerceAtMost(activeClipDurMs)
+                                    Text(
+                                        text = "Effect Duration Window: ${String.format(Locale.US, "%.1fs", effStartSec)} → ${String.format(Locale.US, "%.1fs", effEndMsResolved / 1000f)}",
+                                        color = TextMuted,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Slider(
+                                            value = activeClipEffectsWindow.effectStartOffsetMs.coerceIn(0L, activeClipDurMs - 100L).toFloat(),
+                                            onValueChange = { v ->
+                                                val s = v.toLong().coerceIn(0L, effEndMsResolved - 100L)
+                                                activeClipEffectsWindow = activeClipEffectsWindow.copy(effectStartOffsetMs = s)
+                                                syncActiveClipSegmentProperties()
+                                            },
+                                            valueRange = 0f..(activeClipDurMs - 100L).coerceAtLeast(100L).toFloat(),
+                                            modifier = Modifier.weight(1f).testTag("clip_effects_start_slider")
+                                        )
+                                        Slider(
+                                            value = effEndMsResolved.coerceIn(100L, activeClipDurMs).toFloat(),
+                                            onValueChange = { v ->
+                                                val e = v.toLong().coerceIn(activeClipEffectsWindow.effectStartOffsetMs + 100L, activeClipDurMs)
+                                                activeClipEffectsWindow = activeClipEffectsWindow.copy(effectEndOffsetMs = if (e >= activeClipDurMs - 20L) -1L else e)
+                                                syncActiveClipSegmentProperties()
+                                            },
+                                            valueRange = 100f..activeClipDurMs.toFloat(),
+                                            modifier = Modifier.weight(1f).testTag("clip_effects_end_slider")
+                                        )
+                                    }
+
+                                    Spacer(modifier = Modifier.height(8.dp))
+                                    Text("Trending Video Effects", color = TextMuted, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                                    Spacer(modifier = Modifier.height(6.dp))
+
+                                    val trendingFxList = listOf(
+                                        "None",
+                                        "Flash Strobe", "Neon Outline", "Retro VHS Glitch", "Soft Dreamy Glow", "RGB Split", "Zoom Shake", "Cinema Grain 4K", "Vlog Vintage", "Cyberpunk Light",
+                                        "Cyber Glitch", "Electro Strobe", "Matrix Digital", "Color Fringe", "Bad Signal", "Psychedelic Shimmer", "Acid Spill", "Mirror Reflection", "Pixel Blur", "Noise Over",
+                                        "Anamorphic Flare", "Sunlight Leak", "Dreamy Glow Pro", "Neon Halo", "Midnight Moonlight", "Vignette Dark", "Warm Sunfire", "S-Log Look", "Lomo Vignette", "HDR Super Bloom",
+                                        "Super 8 Vintage", "16mm Nostalgia", "Old Movie Dust", "Retro Polaroid", "Sepia Dream", "Muted Chrome", "Black & White Classic", "Film Burn Red", "Teal Orange Grade", "Classic Grain",
+                                        "Dynamic Zoom", "Radial Spin", "Ghost Echo", "Soft Mist Focus", "Vertical Blur", "Horizontal Shake", "Motion Trail", "Edge Glow Blur", "Prism Refraction", "Depth Field Blur"
+                                    )
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .horizontalScroll(rememberScrollState()),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        trendingFxList.forEach { fxName ->
+                                            val isSelected = selectedCapCutFx == fxName
+                                            Box(
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(12.dp))
+                                                    .background(if (isSelected) RadiantPink.copy(alpha = 0.3f) else CharcoalSurface)
+                                                    .border(1.dp, if (isSelected) RadiantPink else GlassBorder, RoundedCornerShape(12.dp))
+                                                    .clickable {
+                                                        pushStateSnapshot()
+                                                        selectedCapCutFx = fxName
+                                                        syncActiveClipSegmentProperties()
+                                                    }
+                                                    .padding(horizontal = 12.dp, vertical = 10.dp)
+                                            ) {
+                                                Text(fxName, color = if (isSelected) RadiantPink else TextPrimary, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                            }
                                         }
                                     }
-                                }
 
-                                Spacer(modifier = Modifier.height(12.dp))
+                                    Spacer(modifier = Modifier.height(12.dp))
 
-                                Text("Clip Entrance Animations", color = TextMuted, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
-                                Spacer(modifier = Modifier.height(6.dp))
+                                    Text("Clip Entrance Animations", color = TextMuted, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                                    Spacer(modifier = Modifier.height(6.dp))
 
-                                val clipAnimations = listOf("None", "Zoom In Ramp", "Bounce Slide", "Rotate Flip", "Fade Flash", "Pulse Wobble")
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .horizontalScroll(rememberScrollState()),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    clipAnimations.forEach { animName ->
-                                        val isSelected = selectedClipAnimation == animName
-                                        Box(
-                                            modifier = Modifier
-                                                .clip(RoundedCornerShape(12.dp))
-                                                .background(if (isSelected) ElectricBlue.copy(alpha = 0.3f) else CharcoalSurface)
-                                                .border(1.dp, if (isSelected) ElectricBlue else GlassBorder, RoundedCornerShape(12.dp))
-                                                .clickable {
-                                                    pushStateSnapshot()
-                                                    selectedClipAnimation = animName
-                                                }
-                                                .padding(horizontal = 12.dp, vertical = 8.dp)
-                                        ) {
-                                            Text(animName, color = if (isSelected) ElectricBlue else TextPrimary, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                    val clipAnimations = listOf("None", "Zoom In Ramp", "Bounce Slide", "Rotate Flip", "Fade Flash", "Pulse Wobble")
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .horizontalScroll(rememberScrollState()),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        clipAnimations.forEach { animName ->
+                                            val isSelected = selectedClipAnimation == animName
+                                            Box(
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(12.dp))
+                                                    .background(if (isSelected) ElectricBlue.copy(alpha = 0.3f) else CharcoalSurface)
+                                                    .border(1.dp, if (isSelected) ElectricBlue else GlassBorder, RoundedCornerShape(12.dp))
+                                                    .clickable {
+                                                        pushStateSnapshot()
+                                                        selectedClipAnimation = animName
+                                                        syncActiveClipSegmentProperties()
+                                                    }
+                                                    .padding(horizontal = 12.dp, vertical = 10.dp)
+                                            ) {
+                                                Text(animName, color = if (isSelected) ElectricBlue else TextPrimary, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                            }
                                         }
                                     }
-                                }
                                 }
 
                                 Spacer(modifier = Modifier.height(8.dp))
@@ -5995,15 +7575,17 @@ fun VideoEditorScreen(
                                     Button(
                                         onClick = {
                                             pushStateSnapshot()
+                                            syncActiveClipSegmentProperties()
                                             activeTool = null
-                                            Toast.makeText(context, "CapCut FX Applied: $selectedCapCutFx", Toast.LENGTH_SHORT).show()
+                                            Toast.makeText(context, "FX Applied to $activeClipLabel: $selectedCapCutFx", Toast.LENGTH_SHORT).show()
                                         },
+                                        modifier = Modifier.heightIn(min = 48.dp).testTag("apply_effects_button"),
                                         colors = ButtonDefaults.buttonColors(containerColor = RadiantPink, contentColor = TextPrimary),
                                         shape = RoundedCornerShape(14.dp)
                                     ) {
                                         Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(16.dp))
                                         Spacer(modifier = Modifier.width(4.dp))
-                                        Text("Apply Effects", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                        Text("Apply to $activeClipLabel", fontSize = 12.sp, fontWeight = FontWeight.Bold)
                                     }
                                 }
                             }
@@ -6670,1382 +8252,258 @@ fun VideoEditorScreen(
                         }
                     }
 
-                    "bg_remover" -> {
-                        // AI Background Remover & Chroma Key Panel
-                        val emeraldGreen = Color(0xFF00E676)
-                        GlassCard(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(max = maxToolPanelHeight)
-                                .padding(horizontal = 16.dp),
-                            shape = RoundedCornerShape(20.dp),
-                            backgroundColor = CharcoalSurfaceVariant,
-                            borderColor = emeraldGreen.copy(alpha = 0.6f),
-                            borderWidth = 1.dp
-                        ) {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(14.dp)
-                            ) {
-                                // Header
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        Box(
-                                            modifier = Modifier
-                                                .size(28.dp)
-                                                .clip(CircleShape)
-                                                .background(emeraldGreen.copy(alpha = 0.25f)),
-                                            contentAlignment = Alignment.Center
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Default.BlurLinear,
-                                                contentDescription = null,
-                                                tint = emeraldGreen,
-                                                modifier = Modifier.size(16.dp)
-                                            )
-                                        }
-                                        Spacer(modifier = Modifier.width(8.dp))
-                                        Text(
-                                            text = "AI Background Remover",
-                                            color = TextPrimary,
-                                            fontSize = 15.sp,
-                                            fontWeight = FontWeight.Bold
-                                        )
-                                    }
-
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        if (bgRemoverConfig.enabled) {
-                                            IconButton(
-                                                onClick = {
-                                                    pushStateSnapshot()
-                                                    bgRemoverConfig = com.example.engine.BgRemoverConfig()
-                                                },
-                                                modifier = Modifier.size(32.dp)
-                                            ) {
-                                                Icon(
-                                                    imageVector = Icons.Default.Refresh,
-                                                    contentDescription = "Reset",
-                                                    tint = TextMuted,
-                                                    modifier = Modifier.size(18.dp)
-                                                )
-                                            }
-                                            Spacer(modifier = Modifier.width(4.dp))
-                                        }
-                                        IconButton(
-                                            onClick = { activeTool = null },
-                                            modifier = Modifier.size(32.dp)
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Default.Close,
-                                                contentDescription = "Close",
-                                                tint = TextSecondary,
-                                                modifier = Modifier.size(18.dp)
-                                            )
-                                        }
-                                    }
-                                }
-
-                                Spacer(modifier = Modifier.height(8.dp))
-
-                                Column(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .weight(1f, fill = false)
-                                        .verticalScroll(rememberScrollState())
-                                ) {
-                                // 1-Click Cutout Button (MediaPipe / ML Kit Selfie Segmentation)
-                                Button(
-                                    onClick = {
-                                        if (activeVideoUri != null) {
-                                            isCutoutProcessing = true
-                                            cutoutProgressMsg = "Processing MediaPipe & ML Kit Selfie Segmentation..."
-                                            coroutineScope.launch {
-                                                try {
-                                                    delay(650)
-                                                    pushStateSnapshot()
-                                                    bgRemoverConfig = bgRemoverConfig.copy(enabled = true)
-                                                    cutoutProgressMsg = "AI Segmentation mask generated successfully!"
-                                                    delay(350)
-                                                    isCutoutProcessing = false
-                                                    Toast.makeText(context, "Background removed with AI Selfie Segmentation", Toast.LENGTH_SHORT).show()
-                                                } catch (e: Exception) {
-                                                    isCutoutProcessing = false
-                                                    Toast.makeText(context, "Cutout error: ${e.message}", Toast.LENGTH_SHORT).show()
-                                                }
-                                            }
-                                        } else {
-                                            Toast.makeText(context, "No clip selected", Toast.LENGTH_SHORT).show()
-                                        }
-                                    },
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .height(40.dp)
-                                        .testTag("ai_cutout_process_button"),
-                                    colors = ButtonDefaults.buttonColors(
-                                        containerColor = emeraldGreen,
-                                        contentColor = Color.Black
-                                    ),
-                                    shape = RoundedCornerShape(12.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.AutoAwesome,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(16.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Text(
-                                        text = "⚡ Auto Remove BG (MediaPipe AI)",
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.Bold
-                                    )
-                                }
-
-                                Spacer(modifier = Modifier.height(8.dp))
-
-                                // Enable / Disable 1-Click AI Removal Toggle
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clip(RoundedCornerShape(12.dp))
-                                        .background(CharcoalSurface)
-                                        .clickable {
-                                            pushStateSnapshot()
-                                            bgRemoverConfig = bgRemoverConfig.copy(enabled = !bgRemoverConfig.enabled)
-                                        }
-                                        .padding(horizontal = 12.dp, vertical = 8.dp),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        Icon(
-                                            imageVector = if (bgRemoverConfig.enabled) Icons.Default.CheckCircle else Icons.Default.BlurLinear,
-                                            contentDescription = null,
-                                            tint = if (bgRemoverConfig.enabled) emeraldGreen else TextMuted,
-                                            modifier = Modifier.size(18.dp)
-                                        )
-                                        Spacer(modifier = Modifier.width(8.dp))
-                                        Column {
-                                            Text(
-                                                text = if (bgRemoverConfig.enabled) "AI Cutout Enabled" else "Enable AI Cutout",
-                                                color = if (bgRemoverConfig.enabled) emeraldGreen else TextPrimary,
-                                                fontSize = 13.sp,
-                                                fontWeight = FontWeight.SemiBold
-                                            )
-                                            Text(
-                                                text = "Real-time selfie segmentation & chroma keying",
-                                                color = TextMuted,
-                                                fontSize = 10.sp
-                                            )
-                                        }
-                                    }
-                                    androidx.compose.material3.Switch(
-                                        checked = bgRemoverConfig.enabled,
-                                        onCheckedChange = { isChecked ->
-                                            pushStateSnapshot()
-                                            bgRemoverConfig = bgRemoverConfig.copy(enabled = isChecked)
-                                        },
-                                        colors = androidx.compose.material3.SwitchDefaults.colors(
-                                            checkedThumbColor = Color.White,
-                                            checkedTrackColor = emeraldGreen,
-                                            uncheckedThumbColor = TextMuted,
-                                            uncheckedTrackColor = CharcoalSurfaceVariant
-                                        )
-                                    )
-                                }
-
-                                if (bgRemoverConfig.enabled) {
-                                    Spacer(modifier = Modifier.height(10.dp))
-
-                                    // Mode Selector: Green Screen, Transparent, Blur, Solid Color, Replace Image
-                                    val bgModes = listOf(
-                                        "green_screen" to "Chroma",
-                                        "transparent" to "Alpha",
-                                        "blur" to "Blur BG",
-                                        "solid_color" to "Color",
-                                        "replace_image" to "Replace"
-                                    )
-                                    val modeScrollState = rememberScrollState()
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .horizontalScroll(modeScrollState),
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                    ) {
-                                        bgModes.forEach { (modeKey, modeName) ->
-                                            val isSelected = bgRemoverConfig.mode == modeKey
-                                            Box(
-                                                modifier = Modifier
-                                                    .clip(RoundedCornerShape(10.dp))
-                                                    .background(if (isSelected) emeraldGreen.copy(alpha = 0.25f) else CharcoalSurface)
-                                                    .border(
-                                                        width = 1.dp,
-                                                        color = if (isSelected) emeraldGreen else GlassBorder,
-                                                        shape = RoundedCornerShape(10.dp)
-                                                    )
-                                                    .clickable {
-                                                        pushStateSnapshot()
-                                                        bgRemoverConfig = bgRemoverConfig.copy(mode = modeKey)
-                                                    }
-                                                    .padding(horizontal = 12.dp, vertical = 6.dp),
-                                                contentAlignment = Alignment.Center
-                                            ) {
-                                                Text(
-                                                    text = modeName,
-                                                    color = if (isSelected) emeraldGreen else TextSecondary,
-                                                    fontSize = 11.sp,
-                                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
-                                                )
-                                            }
-                                        }
-                                    }
-
-                                    Spacer(modifier = Modifier.height(10.dp))
-
-                                    // Solid Color / Chroma Key Color Selector
-                                    if (bgRemoverConfig.mode == "solid_color" || bgRemoverConfig.mode == "green_screen") {
-                                        val colorPresets = listOf(
-                                            "#00FF00" to Color(0xFF00FF00),
-                                            "#0000FF" to Color(0xFF0000FF),
-                                            "#FF00FF" to Color(0xFFFF00FF),
-                                            "#00FFFF" to Color(0xFF00FFFF),
-                                            "#FFFFFF" to Color(0xFFFFFFFF),
-                                            "#000000" to Color(0xFF000000)
-                                        )
-                                        Row(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            Text(
-                                                text = "Color:",
-                                                color = TextMuted,
-                                                fontSize = 11.sp
-                                            )
-                                            colorPresets.forEach { (hex, clr) ->
-                                                val isSelected = bgRemoverConfig.colorHex.equals(hex, ignoreCase = true)
-                                                Box(
-                                                    modifier = Modifier
-                                                        .size(24.dp)
-                                                        .clip(CircleShape)
-                                                        .background(clr)
-                                                        .border(
-                                                            width = if (isSelected) 2.dp else 1.dp,
-                                                            color = if (isSelected) TextPrimary else GlassBorder,
-                                                            shape = CircleShape
-                                                        )
-                                                        .clickable {
-                                                            pushStateSnapshot()
-                                                            bgRemoverConfig = bgRemoverConfig.copy(colorHex = hex)
-                                                        }
-                                                )
-                                            }
-                                        }
-                                        Spacer(modifier = Modifier.height(8.dp))
-                                    }
-
-                                    // Replace Image Mode
-                                    if (bgRemoverConfig.mode == "replace_image") {
-                                        Row(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.SpaceBetween,
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            Text(
-                                                text = if (bgRemoverConfig.replaceBgUri != null) "Custom BG Selected" else "No BG image selected",
-                                                color = TextSecondary,
-                                                fontSize = 11.sp
-                                            )
-                                            Button(
-                                                onClick = { bgImagePickerLauncher.launch(arrayOf("image/*")) },
-                                                colors = ButtonDefaults.buttonColors(containerColor = emeraldGreen.copy(alpha = 0.3f), contentColor = emeraldGreen),
-                                                shape = RoundedCornerShape(10.dp),
-                                                contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                                                modifier = Modifier.height(28.dp)
-                                            ) {
-                                                Icon(
-                                                    imageVector = Icons.Default.PhotoLibrary,
-                                                    contentDescription = null,
-                                                    modifier = Modifier.size(14.dp)
-                                                )
-                                                Spacer(modifier = Modifier.width(4.dp))
-                                                Text("Choose Image", fontSize = 11.sp)
-                                            }
-                                        }
-                                        Spacer(modifier = Modifier.height(8.dp))
-                                    }
-
-                                    // Blur Slider (when Blur mode)
-                                    if (bgRemoverConfig.mode == "blur") {
-                                        Text(
-                                            text = "Blur Amount: ${bgRemoverConfig.blurAmount} px",
-                                            color = TextSecondary,
-                                            fontSize = 11.sp
-                                        )
-                                        Slider(
-                                            value = bgRemoverConfig.blurAmount.toFloat(),
-                                            onValueChange = { bgRemoverConfig = bgRemoverConfig.copy(blurAmount = it.toInt()) },
-                                            valueRange = 2f..50f,
-                                            colors = SliderDefaults.colors(thumbColor = emeraldGreen, activeTrackColor = emeraldGreen),
-                                            modifier = Modifier.fillMaxWidth().height(28.dp)
-                                        )
-                                        Spacer(modifier = Modifier.height(6.dp))
-                                    }
-
-                                    // Feather Softness Slider
-                                    Text(
-                                        text = "Edge Feather: ${bgRemoverConfig.featherAmount}%",
-                                        color = TextSecondary,
-                                        fontSize = 11.sp
-                                    )
-                                    Slider(
-                                        value = bgRemoverConfig.featherAmount.toFloat(),
-                                        onValueChange = { bgRemoverConfig = bgRemoverConfig.copy(featherAmount = it.toInt()) },
-                                        valueRange = 0f..100f,
-                                        colors = SliderDefaults.colors(thumbColor = emeraldGreen, activeTrackColor = emeraldGreen),
-                                        modifier = Modifier.fillMaxWidth().height(28.dp)
-                                    )
-                                }
-                                }
-
-                                Spacer(modifier = Modifier.height(8.dp))
-
-                                // Action Buttons
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.End
-                                ) {
-                                    Button(
-                                        onClick = {
-                                            pushStateSnapshot()
-                                            activeTool = null
-                                        },
-                                        colors = ButtonDefaults.buttonColors(containerColor = emeraldGreen, contentColor = Color.Black),
-                                        shape = RoundedCornerShape(12.dp)
-                                    ) {
-                                        Icon(imageVector = Icons.Default.Check, contentDescription = null, modifier = Modifier.size(16.dp))
-                                        Spacer(modifier = Modifier.width(4.dp))
-                                        Text("Apply", fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                                    }
-                                }
-                            }
-                        }
-                    }
-
                     "transitions" -> {
-                        // Transitions Tool Panel (8 Transitions: Fade, Zoom In, Zoom Out, Slide Left, Slide Right, Dissolve, Wipe, Blur + Duration Slider)
-                        GlassCard(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(max = maxToolPanelHeight)
-                                .padding(horizontal = 16.dp),
-                            shape = RoundedCornerShape(20.dp),
-                            backgroundColor = CharcoalSurfaceVariant,
-                            borderColor = purpleAccent.copy(alpha = 0.6f),
-                            borderWidth = 1.dp
-                        ) {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(14.dp)
-                            ) {
-                                // Header
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        Box(
-                                            modifier = Modifier
-                                                .size(28.dp)
-                                                .clip(CircleShape)
-                                                .background(purpleAccent.copy(alpha = 0.25f)),
-                                            contentAlignment = Alignment.Center
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Default.Animation,
-                                                contentDescription = null,
-                                                tint = purpleAccent,
-                                                modifier = Modifier.size(16.dp)
-                                            )
-                                        }
-                                        Spacer(modifier = Modifier.width(8.dp))
-                                        Text(
-                                            text = "Video Transitions",
-                                            color = TextPrimary,
-                                            fontSize = 15.sp,
-                                            fontWeight = FontWeight.Bold
-                                        )
-                                    }
-
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        if (selectedTransition != null) {
-                                            IconButton(
-                                                onClick = {
-                                                    pushStateSnapshot()
-                                                    selectedTransition = null
-                                                },
-                                                modifier = Modifier.size(32.dp)
-                                            ) {
-                                                Icon(
-                                                    imageVector = Icons.Default.Refresh,
-                                                    contentDescription = "None",
-                                                    tint = TextMuted,
-                                                    modifier = Modifier.size(18.dp)
-                                                )
-                                            }
-                                            Spacer(modifier = Modifier.width(4.dp))
-                                        }
-                                        IconButton(
-                                            onClick = { activeTool = null },
-                                            modifier = Modifier
-                                                .size(32.dp)
-                                                .testTag("close_transitions_button")
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Default.Close,
-                                                contentDescription = "Close",
-                                                tint = TextSecondary,
-                                                modifier = Modifier.size(18.dp)
-                                            )
-                                        }
-                                    }
-                                }
-
-                                Spacer(modifier = Modifier.height(8.dp))
-
-                                Column(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .weight(1f, fill = false)
-                                        .verticalScroll(rememberScrollState())
-                                ) {
-                                // Horizontal Scroll of 8 Transitions
-                                val transitionScrollState = rememberScrollState()
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .horizontalScroll(transitionScrollState),
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                                ) {
-                                    transitionsList.forEach { item ->
-                                        val isSelected = selectedTransition == item.id
-                                        Column(
-                                            horizontalAlignment = Alignment.CenterHorizontally,
-                                            modifier = Modifier
-                                                .width(68.dp)
-                                                .clickable {
-                                                    pushStateSnapshot()
-                                                    selectedTransition = item.id
-                                                }
-                                        ) {
-                                            Box(
-                                                modifier = Modifier
-                                                    .size(54.dp)
-                                                    .clip(RoundedCornerShape(14.dp))
-                                                    .background(
-                                                        if (isSelected) purpleAccent.copy(alpha = 0.25f)
-                                                        else CharcoalSurface
-                                                    )
-                                                    .border(
-                                                        width = if (isSelected) 2.5.dp else 1.dp,
-                                                        color = if (isSelected) purpleAccent else GlassBorder,
-                                                        shape = RoundedCornerShape(14.dp)
-                                                    ),
-                                                contentAlignment = Alignment.Center
-                                            ) {
-                                                Icon(
-                                                    imageVector = item.icon,
-                                                    contentDescription = item.name,
-                                                    tint = if (isSelected) purpleAccent else TextSecondary,
-                                                    modifier = Modifier.size(24.dp)
-                                                )
-
-                                                if (isSelected) {
-                                                    Box(
-                                                        modifier = Modifier
-                                                            .align(Alignment.TopEnd)
-                                                            .padding(4.dp)
-                                                            .size(14.dp)
-                                                            .clip(CircleShape)
-                                                            .background(purpleAccent),
-                                                        contentAlignment = Alignment.Center
-                                                    ) {
-                                                        Icon(
-                                                            imageVector = Icons.Default.Check,
-                                                            contentDescription = null,
-                                                            tint = Color.Black,
-                                                            modifier = Modifier.size(10.dp)
-                                                        )
-                                                    }
-                                                }
-                                            }
-
-                                            Spacer(modifier = Modifier.height(6.dp))
-
-                                            Text(
-                                                text = item.name,
-                                                color = if (isSelected) purpleAccent else TextSecondary,
-                                                fontSize = 11.sp,
-                                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                                                maxLines = 1
-                                            )
-                                        }
-                                    }
-                                }
-
-                                Spacer(modifier = Modifier.height(14.dp))
-
-                                // Transition Duration Slider (0.3s to 1.5s)
-                                Column(modifier = Modifier.fillMaxWidth()) {
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Text(
-                                            text = "Transition Duration",
-                                            color = TextSecondary,
-                                            fontSize = 12.sp,
-                                            fontWeight = FontWeight.SemiBold
-                                        )
-                                        Text(
-                                            text = String.format(Locale.getDefault(), "%.1fs", transitionDurationSec),
-                                            color = purpleAccent,
-                                            fontSize = 12.sp,
-                                            fontWeight = FontWeight.Bold
-                                        )
-                                    }
-                                    Slider(
-                                        value = transitionDurationSec,
-                                        onValueChange = { transitionDurationSec = it },
-                                        valueRange = 0.3f..1.5f,
-                                        steps = 11,
-                                        colors = SliderDefaults.colors(
-                                            thumbColor = purpleAccent,
-                                            activeTrackColor = purpleAccent,
-                                            inactiveTrackColor = CharcoalSurface
-                                        ),
-                                        modifier = Modifier.fillMaxWidth().testTag("transition_duration_slider")
+                        val safeJunctionIdx = if (clipSegments.size > 1) {
+                            selectedTransitionJunctionIndex.coerceIn(0, clipSegments.lastIndex - 1)
+                        } else 0
+                        val maxTotalMs = v1Layout.totalDurationMs.coerceAtLeast(videoDurationMs).coerceAtLeast(1000L)
+                        com.example.ui.components.Stage6TransitionStudioPanel(
+                            segments = clipSegments.toList(),
+                            selectedJunctionIndex = safeJunctionIdx,
+                            onSelectJunctionIndex = { idx ->
+                                selectedTransitionJunctionIndex = idx
+                                val existing = clipSegments.getOrNull(idx)?.transitionToNext
+                                transitionDraft = existing?.copy() ?: com.example.domain.model.ClipTransitionConfig(
+                                    type = com.example.domain.model.ClipTransitionConfig.TYPE_CROSS_DISSOLVE,
+                                    durationMs = 800L,
+                                    enabled = true
+                                )
+                            },
+                            draftTransition = transitionDraft,
+                            onDraftChange = { nextDraft ->
+                                transitionDraft = nextDraft
+                            },
+                            onPreviewTransition = {
+                                if (clipSegments.size > 1) {
+                                    val junctionStart = v1Layout.junctions.getOrNull(safeJunctionIdx)?.timelineStartMs ?: 0L
+                                    val seekRes = com.example.engine.MultitrackTimelineEngine.resolveSegmentAtTimelineMs(
+                                        clipSegments.toList(),
+                                        (junctionStart - 200L).coerceAtLeast(0L)
                                     )
-                                }
-                                }
-
-                                Spacer(modifier = Modifier.height(8.dp))
-
-                                // Apply Button
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.End
-                                ) {
-                                    Button(
-                                        onClick = {
-                                            pushStateSnapshot()
-                                            activeTool = null
-                                        },
-                                        modifier = Modifier.testTag("apply_transition_button"),
-                                        colors = ButtonDefaults.buttonColors(
-                                            containerColor = purpleAccent,
-                                            contentColor = Color.Black
-                                        ),
-                                        shape = RoundedCornerShape(14.dp)
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Default.Check,
-                                            contentDescription = null,
-                                            modifier = Modifier.size(16.dp)
-                                        )
-                                        Spacer(modifier = Modifier.width(4.dp))
-                                        Text(
-                                            text = "Apply",
-                                            fontSize = 12.sp,
-                                            fontWeight = FontWeight.Bold
-                                        )
+                                    if (seekRes != null) {
+                                        if (seekRes.segment.id != activeClipSegmentId) selectClipSegment(seekRes.segment)
+                                        exoPlayer.seekTo(seekRes.sourcePositionMs)
+                                        currentPlayheadMs = seekRes.sourcePositionMs
                                     }
+                                    isPreviewingTransition = false
+                                    isPreviewingTransition = true
                                 }
-                            }
-                        }
+                            },
+                            onApplyToJunction = { cfg ->
+                                if (safeJunctionIdx in 0 until clipSegments.lastIndex) {
+                                    pushStateSnapshot()
+                                    val clampedDur = if (com.example.engine.Stage6TransitionEngine.isInterClipOverlapTransition(cfg.type)) {
+                                        com.example.engine.Stage6TransitionEngine.clampOverlapForPair(
+                                            clipSegments[safeJunctionIdx],
+                                            clipSegments[safeJunctionIdx + 1],
+                                            cfg.durationMs
+                                        ).takeIf { it > 0L } ?: cfg.durationMs.coerceIn(200L, 2500L)
+                                    } else {
+                                        cfg.durationMs.coerceIn(200L, 2500L)
+                                    }
+                                    val normalized = cfg.copy(
+                                        enabled = true,
+                                        durationMs = clampedDur
+                                    )
+                                    clipSegments[safeJunctionIdx] = clipSegments[safeJunctionIdx].copy(transitionToNext = normalized)
+                                    transitionDraft = normalized
+                                    selectedTransition = normalized.type
+                                    transitionDurationSec = normalized.durationMs / 1000f
+                                    Toast.makeText(context, "${normalized.type} applied to Cut ${safeJunctionIdx + 1}", Toast.LENGTH_SHORT).show()
+                                }
+                            },
+                            onApplyToAllJunctions = { cfg ->
+                                if (clipSegments.size > 1) {
+                                    pushStateSnapshot()
+                                    for (i in 0 until clipSegments.lastIndex) {
+                                        val clampedDur = if (com.example.engine.Stage6TransitionEngine.isInterClipOverlapTransition(cfg.type)) {
+                                            com.example.engine.Stage6TransitionEngine.clampOverlapForPair(
+                                                clipSegments[i],
+                                                clipSegments[i + 1],
+                                                cfg.durationMs
+                                            ).takeIf { it > 0L } ?: cfg.durationMs.coerceIn(200L, 2500L)
+                                        } else {
+                                            cfg.durationMs.coerceIn(200L, 2500L)
+                                        }
+                                        val normalized = cfg.copy(
+                                            enabled = true,
+                                            durationMs = clampedDur
+                                        )
+                                        clipSegments[i] = clipSegments[i].copy(transitionToNext = normalized)
+                                    }
+                                    selectedTransition = cfg.type
+                                    transitionDurationSec = cfg.durationMs / 1000f
+                                    Toast.makeText(context, "${cfg.type} applied to all ${clipSegments.lastIndex} cuts", Toast.LENGTH_SHORT).show()
+                                }
+                            },
+                            onRemoveTransition = {
+                                if (safeJunctionIdx in 0 until clipSegments.lastIndex) {
+                                    pushStateSnapshot()
+                                    clipSegments[safeJunctionIdx] = clipSegments[safeJunctionIdx].copy(transitionToNext = null)
+                                    transitionDraft = com.example.domain.model.ClipTransitionConfig(enabled = false)
+                                    if (clipSegments.none { it.transitionToNext?.enabled == true }) {
+                                        selectedTransition = null
+                                    }
+                                    Toast.makeText(context, "Transition removed", Toast.LENGTH_SHORT).show()
+                                }
+                            },
+                            onResetTransition = {
+                                if (clipSegments.size > 1) {
+                                    pushStateSnapshot()
+                                    for (i in 0 until clipSegments.lastIndex) {
+                                        clipSegments[i] = clipSegments[i].copy(transitionToNext = null)
+                                    }
+                                    transitionDraft = com.example.domain.model.ClipTransitionConfig(enabled = false)
+                                    selectedTransition = null
+                                    Toast.makeText(context, "All clip transitions reset", Toast.LENGTH_SHORT).show()
+                                }
+                            },
+                            canUndo = undoStack.isNotEmpty(),
+                            canRedo = redoStack.isNotEmpty(),
+                            onUndo = { handleUndo() },
+                            onRedo = { handleRedo() },
+                            onClose = { activeTool = null },
+                            modifier = Modifier.heightIn(max = maxToolPanelHeight)
+                        )
                     }
 
                     "text" -> {
-                        // Text Overlay & Keyframe Motion Panel
-                        GlassCard(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(max = maxToolPanelHeight)
-                                .padding(horizontal = 16.dp),
-                            shape = RoundedCornerShape(20.dp),
-                            backgroundColor = CharcoalSurfaceVariant,
-                            borderColor = goldAccent.copy(alpha = 0.6f),
-                            borderWidth = 1.dp
-                        ) {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(14.dp)
-                            ) {
-                                // Header
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        Box(
-                                            modifier = Modifier
-                                                .size(28.dp)
-                                                .clip(CircleShape)
-                                                .background(goldAccent.copy(alpha = 0.25f)),
-                                            contentAlignment = Alignment.Center
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Default.TextFields,
-                                                contentDescription = null,
-                                                tint = goldAccent,
-                                                modifier = Modifier.size(16.dp)
-                                            )
-                                        }
-                                        Spacer(modifier = Modifier.width(8.dp))
-                                        Text(
-                                            text = "Text & Keyframe Motion",
-                                            color = TextPrimary,
-                                            fontSize = 15.sp,
-                                            fontWeight = FontWeight.Bold
-                                        )
-                                    }
-
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        if (overlayText.isNotBlank() || stickerEmoji.isNotBlank() || keyframes.isNotEmpty()) {
-                                            IconButton(
-                                                onClick = {
-                                                    pushStateSnapshot()
-                                                    overlayText = ""
-                                                    stickerEmoji = ""
-                                                    keyframes.clear()
-                                                    selectedKeyframeTimeMs = -1L
-                                                },
-                                                modifier = Modifier.size(32.dp)
-                                            ) {
-                                                Icon(
-                                                    imageVector = Icons.Default.DeleteOutline,
-                                                    contentDescription = "Clear Text & Motion",
-                                                    tint = RadiantPink,
-                                                    modifier = Modifier.size(18.dp)
-                                                )
-                                            }
-                                            Spacer(modifier = Modifier.width(4.dp))
-                                        }
-                                        IconButton(
-                                            onClick = { activeTool = null },
-                                            modifier = Modifier
-                                                .size(32.dp)
-                                                .testTag("close_text_button")
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Default.Close,
-                                                contentDescription = "Close",
-                                                tint = TextSecondary,
-                                                modifier = Modifier.size(18.dp)
-                                            )
-                                        }
-                                    }
+                        val maxTotalMs = v1Layout.totalDurationMs.coerceAtLeast(videoDurationMs).coerceAtLeast(3000L)
+                        com.example.ui.components.Stage6TextStudioPanel(
+                            layers = multitrackState.textClips,
+                            selectedLayerId = selectedTextLayerId,
+                            currentTimelineMs = currentTimelineMs,
+                            maxTimelineDurationMs = maxTotalMs,
+                            onSelectLayer = { layerId ->
+                                selectedTextLayerId = layerId
+                                multitrackState = multitrackState.copy(
+                                    selectedTrackId = com.example.engine.TimelineTrackIds.TEXT,
+                                    selectedItemId = layerId
+                                )
+                            },
+                            onAddLayer = {
+                                pushStateSnapshot()
+                                val timelinePos = currentTimelineMs.coerceIn(0L, (maxTotalMs - 1000L).coerceAtLeast(0L))
+                                val newLayer = com.example.domain.model.ProjectTextOverlay(
+                                    id = "txt_${java.util.UUID.randomUUID().toString().take(6)}",
+                                    text = "Text ${multitrackState.textClips.size + 1}",
+                                    startMs = timelinePos,
+                                    endMs = (timelinePos + 3000L).coerceAtMost(maxTotalMs),
+                                    positionX = 0.5f,
+                                    positionY = (0.35f + (multitrackState.textClips.size % 4) * 0.10f).coerceIn(0.15f, 0.85f),
+                                    colorHex = "#FFFFFF",
+                                    fontSizeSp = 28f,
+                                    fontStyle = "Sans",
+                                    zOrder = (multitrackState.textClips.maxOfOrNull { it.zOrder } ?: -1) + 1
+                                )
+                                multitrackState = multitrackState.copy(
+                                    textClips = multitrackState.textClips + newLayer,
+                                    selectedTrackId = com.example.engine.TimelineTrackIds.TEXT,
+                                    selectedItemId = newLayer.id
+                                )
+                                selectedTextLayerId = newLayer.id
+                            },
+                            onDuplicateLayer = { src ->
+                                pushStateSnapshot()
+                                val dup = com.example.engine.Stage6TextEngine.duplicateLayer(src, maxTotalMs)
+                                multitrackState = multitrackState.copy(
+                                    textClips = multitrackState.textClips + dup,
+                                    selectedTrackId = com.example.engine.TimelineTrackIds.TEXT,
+                                    selectedItemId = dup.id
+                                )
+                                selectedTextLayerId = dup.id
+                            },
+                            onUpdateLayer = { updated ->
+                                if (multitrackState.textClips.firstOrNull()?.id == updated.id) {
+                                    overlayText = updated.text
                                 }
-
-                                Spacer(modifier = Modifier.height(8.dp))
-
-                                // Sub-Tabs: Text & Style | Stickers & PiP | Keyframes
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clip(RoundedCornerShape(12.dp))
-                                        .background(CharcoalSurface)
-                                        .padding(3.dp),
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                                ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .clip(RoundedCornerShape(9.dp))
-                                            .background(
-                                                if (textSubTab == "style") goldAccent.copy(alpha = 0.25f)
-                                                else Color.Transparent
-                                            )
-                                            .clickable { textSubTab = "style" }
-                                            .padding(vertical = 6.dp),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Text(
-                                            text = "Text & Font",
-                                            color = if (textSubTab == "style") goldAccent else TextSecondary,
-                                            fontSize = 11.sp,
-                                            fontWeight = FontWeight.Bold
-                                        )
+                                multitrackState = multitrackState.copy(
+                                    textClips = multitrackState.textClips.map {
+                                        if (it.id == updated.id) updated else it
                                     }
+                                )
+                            },
+                            onDeleteLayer = { delId ->
+                                pushStateSnapshot()
+                                val nextList = multitrackState.textClips.filterNot { it.id == delId }
+                                multitrackState = multitrackState.copy(
+                                    textClips = nextList,
+                                    selectedItemId = nextList.firstOrNull()?.id.orEmpty()
+                                )
+                                selectedTextLayerId = nextList.firstOrNull()?.id.orEmpty()
+                                if (nextList.isEmpty()) overlayText = ""
+                            },
+                            onReorderZ = { layerId, bringForward ->
+                                pushStateSnapshot()
+                                multitrackState = multitrackState.copy(
+                                    textClips = com.example.engine.Stage6TextEngine.reorderLayerZ(
+                                        multitrackState.textClips,
+                                        layerId,
+                                        bringForward
+                                    )
+                                )
+                            },
+                            canUndo = undoStack.isNotEmpty(),
+                            canRedo = redoStack.isNotEmpty(),
+                            onUndo = { handleUndo() },
+                            onRedo = { handleRedo() },
+                            onClose = { activeTool = null },
+                            modifier = Modifier.heightIn(max = maxToolPanelHeight)
+                        )
+                    }
 
-                                    Box(
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .clip(RoundedCornerShape(9.dp))
-                                            .background(
-                                                if (textSubTab == "sticker" || textSubTab == "pip") ElectricBlue.copy(alpha = 0.25f)
-                                                else Color.Transparent
-                                            )
-                                            .clickable { textSubTab = "sticker" }
-                                            .padding(vertical = 6.dp),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Text(
-                                            text = if (pipOverlayUri != null) "PiP & Stickers ✓" else "PiP & Stickers",
-                                            color = if (textSubTab == "sticker" || textSubTab == "pip") ElectricBlue else TextSecondary,
-                                            fontSize = 11.sp,
-                                            fontWeight = FontWeight.Bold
-                                        )
+                    "overlay" -> {
+                        val maxTotalMs = v1Layout.totalDurationMs.coerceAtLeast(videoDurationMs).coerceAtLeast(3000L)
+                        com.example.ui.components.Stage6OverlayPipStudioPanel(
+                            overlays = multitrackState.overlayClips,
+                            selectedOverlayId = selectedOverlayClipId,
+                            maxTimelineDurationMs = maxTotalMs,
+                            onSelectOverlay = { ovId ->
+                                selectedOverlayClipId = ovId
+                                multitrackState = multitrackState.copy(
+                                    selectedTrackId = com.example.engine.TimelineTrackIds.V2_OVERLAY,
+                                    selectedItemId = ovId
+                                )
+                            },
+                            onAddVideoPipClick = { pipVideoPickerLauncher.launch(arrayOf("video/*")) },
+                            onAddImageOverlayClick = { pipImagePickerLauncher.launch(arrayOf("image/*")) },
+                            onUpdateOverlay = { updated ->
+                                multitrackState = multitrackState.copy(
+                                    overlayClips = multitrackState.overlayClips.map {
+                                        if (it.id == updated.id) updated else it
                                     }
-
-                                    Box(
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .clip(RoundedCornerShape(9.dp))
-                                            .background(
-                                                if (textSubTab == "keyframe") cyanAccent.copy(alpha = 0.25f)
-                                                else Color.Transparent
-                                            )
-                                            .clickable { textSubTab = "keyframe" }
-                                            .padding(vertical = 6.dp),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.Center
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Default.Diamond,
-                                                contentDescription = null,
-                                                tint = if (textSubTab == "keyframe") cyanAccent else TextSecondary,
-                                                modifier = Modifier.size(12.dp)
-                                            )
-                                            Spacer(modifier = Modifier.width(3.dp))
-                                            Text(
-                                                text = if (keyframes.isNotEmpty()) "Keys (${keyframes.size})" else "Keyframes",
-                                                color = if (textSubTab == "keyframe") cyanAccent else TextSecondary,
-                                                fontSize = 11.sp,
-                                                fontWeight = FontWeight.Bold
-                                            )
-                                        }
-                                    }
+                                )
+                            },
+                            onDeleteOverlay = { delId ->
+                                pushStateSnapshot()
+                                val remaining = multitrackState.overlayClips.filterNot { it.id == delId }
+                                multitrackState = multitrackState.copy(
+                                    overlayClips = remaining,
+                                    selectedItemId = remaining.firstOrNull()?.id.orEmpty()
+                                )
+                                selectedOverlayClipId = remaining.firstOrNull()?.id.orEmpty()
+                                if (remaining.isEmpty()) {
+                                    pipOverlayUri = null
+                                    pipOverlayBitmap = null
                                 }
-
-                                Spacer(modifier = Modifier.height(8.dp))
-
-                                Column(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .weight(1f, fill = false)
-                                        .verticalScroll(rememberScrollState())
-                                ) {
-                                if (textSubTab == "style") {
-                                    // Text Input Field
-                                    OutlinedTextField(
-                                        value = overlayText,
-                                        onValueChange = { overlayText = it },
-                                        placeholder = {
-                                            Text(
-                                                text = "Enter text to overlay...",
-                                                color = TextMuted,
-                                                fontSize = 13.sp
-                                            )
-                                        },
-                                        singleLine = true,
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .testTag("overlay_text_field"),
-                                        shape = RoundedCornerShape(12.dp),
-                                        colors = OutlinedTextFieldDefaults.colors(
-                                            focusedBorderColor = goldAccent,
-                                            unfocusedBorderColor = GlassBorder,
-                                            focusedTextColor = TextPrimary,
-                                            unfocusedTextColor = TextPrimary,
-                                            cursorColor = goldAccent,
-                                            focusedContainerColor = CharcoalSurface,
-                                            unfocusedContainerColor = CharcoalSurface
-                                        )
+                            },
+                            onReorderZ = { ovId, bringForward ->
+                                pushStateSnapshot()
+                                multitrackState = multitrackState.copy(
+                                    overlayClips = com.example.engine.Stage6PipEngine.reorderOverlayZ(
+                                        multitrackState.overlayClips,
+                                        ovId,
+                                        bringForward
                                     )
-
-                                    Spacer(modifier = Modifier.height(8.dp))
-
-                                    // Font Style selector (Sans, Serif, Mono, Display)
-                                    Text(
-                                        text = "FONT STYLE",
-                                        color = TextMuted,
-                                        fontSize = 9.sp,
-                                        fontWeight = FontWeight.ExtraBold,
-                                        letterSpacing = 0.5.sp,
-                                        modifier = Modifier.padding(bottom = 4.dp)
-                                    )
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                    ) {
-                                        listOf("Sans", "Serif", "Mono", "Display").forEach { styleName ->
-                                            val isStyleSelected = overlayFontStyle == styleName
-                                            Box(
-                                                modifier = Modifier
-                                                    .weight(1f)
-                                                    .clip(RoundedCornerShape(8.dp))
-                                                    .background(if (isStyleSelected) goldAccent.copy(alpha = 0.25f) else CharcoalSurface)
-                                                    .border(
-                                                        width = if (isStyleSelected) 1.5.dp else 0.5.dp,
-                                                        color = if (isStyleSelected) goldAccent else GlassBorder,
-                                                        shape = RoundedCornerShape(8.dp)
-                                                    )
-                                                    .clickable {
-                                                        pushStateSnapshot()
-                                                        overlayFontStyle = styleName
-                                                    }
-                                                    .padding(vertical = 6.dp)
-                                                    .testTag("overlay_font_${styleName.lowercase()}"),
-                                                contentAlignment = Alignment.Center
-                                            ) {
-                                                Text(
-                                                    text = styleName,
-                                                    color = if (isStyleSelected) goldAccent else TextPrimary,
-                                                    fontSize = 11.sp,
-                                                    fontWeight = FontWeight.Bold
-                                                )
-                                            }
-                                        }
-                                    }
-
-                                    Spacer(modifier = Modifier.height(10.dp))
-
-                                    // Color Palette Row (6 Colors)
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        textColors.forEach { (name, color) ->
-                                            val isSelected = overlayColor == color
-                                            Box(
-                                                modifier = Modifier
-                                                    .size(34.dp)
-                                                    .clip(CircleShape)
-                                                .background(color)
-                                                .border(
-                                                    width = if (isSelected) 3.dp else 1.dp,
-                                                    color = if (isSelected) goldAccent else GlassBorder,
-                                                    shape = CircleShape
-                                                )
-                                                .clickable {
-                                                    pushStateSnapshot()
-                                                    overlayColor = color
-                                                },
-                                                contentAlignment = Alignment.Center
-                                            ) {
-                                                if (isSelected) {
-                                                    Icon(
-                                                        imageVector = Icons.Default.Check,
-                                                        contentDescription = name,
-                                                        tint = if (color == Color.White || color == Color(0xFFFFD700) || color == Color(0xFF00E5FF)) Color.Black else Color.White,
-                                                        modifier = Modifier.size(15.dp)
-                                                    )
-                                                }
-                                            }
-                                        }
-                                    }
-
-                                    Spacer(modifier = Modifier.height(10.dp))
-
-                                    // Size & Position Controls
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                                    ) {
-                                        // 3 Font Sizes: Small, Medium, Large
-                                        Column(modifier = Modifier.weight(1f)) {
-                                            Text(
-                                                text = "SIZE",
-                                                color = TextMuted,
-                                                fontSize = 9.sp,
-                                                fontWeight = FontWeight.ExtraBold,
-                                                letterSpacing = 0.5.sp,
-                                                modifier = Modifier.padding(bottom = 4.dp)
-                                            )
-                                            Row(
-                                                modifier = Modifier.fillMaxWidth(),
-                                                horizontalArrangement = Arrangement.spacedBy(4.dp)
-                                            ) {
-                                                listOf("Small", "Medium", "Large").forEach { sizeLabel ->
-                                                    val isSelected = overlayFontSize == sizeLabel
-                                                    Box(
-                                                        modifier = Modifier
-                                                            .weight(1f)
-                                                            .clip(RoundedCornerShape(8.dp))
-                                                            .background(
-                                                                if (isSelected) goldAccent.copy(alpha = 0.25f)
-                                                                else CharcoalSurface
-                                                            )
-                                                            .border(
-                                                                width = if (isSelected) 1.5.dp else 0.5.dp,
-                                                                color = if (isSelected) goldAccent else GlassBorder,
-                                                                shape = RoundedCornerShape(8.dp)
-                                                            )
-                                                            .clickable {
-                                                                pushStateSnapshot()
-                                                                overlayFontSize = sizeLabel
-                                                            }
-                                                            .padding(vertical = 6.dp),
-                                                        contentAlignment = Alignment.Center
-                                                    ) {
-                                                        Text(
-                                                            text = when (sizeLabel) {
-                                                                "Small" -> "S"
-                                                                "Medium" -> "M"
-                                                                else -> "L"
-                                                            },
-                                                            color = if (isSelected) goldAccent else TextPrimary,
-                                                            fontSize = 11.sp,
-                                                            fontWeight = FontWeight.Bold
-                                                        )
-                                                    }
-                                                }
-                                            }
-                                        }
-
-                                        // 3 Positions: Top, Center, Bottom
-                                        Column(modifier = Modifier.weight(1f)) {
-                                            Text(
-                                                text = "POSITION",
-                                                color = TextMuted,
-                                                fontSize = 9.sp,
-                                                fontWeight = FontWeight.ExtraBold,
-                                                letterSpacing = 0.5.sp,
-                                                modifier = Modifier.padding(bottom = 4.dp)
-                                            )
-                                            Row(
-                                                modifier = Modifier.fillMaxWidth(),
-                                                horizontalArrangement = Arrangement.spacedBy(4.dp)
-                                            ) {
-                                                listOf("Top", "Center", "Bottom").forEach { posLabel ->
-                                                    val isSelected = overlayPosition == posLabel
-                                                    Box(
-                                                        modifier = Modifier
-                                                            .weight(1f)
-                                                            .clip(RoundedCornerShape(8.dp))
-                                                            .background(
-                                                                if (isSelected) goldAccent.copy(alpha = 0.25f)
-                                                                else CharcoalSurface
-                                                            )
-                                                            .border(
-                                                                width = if (isSelected) 1.5.dp else 0.5.dp,
-                                                                color = if (isSelected) goldAccent else GlassBorder,
-                                                                shape = RoundedCornerShape(8.dp)
-                                                            )
-                                                            .clickable {
-                                                                pushStateSnapshot()
-                                                                overlayPosition = posLabel
-                                                            }
-                                                            .padding(vertical = 6.dp),
-                                                        contentAlignment = Alignment.Center
-                                                    ) {
-                                                        Text(
-                                                            text = when (posLabel) {
-                                                                "Top" -> "Top"
-                                                                "Center" -> "Mid"
-                                                                else -> "Btm"
-                                                            },
-                                                            color = if (isSelected) goldAccent else TextPrimary,
-                                                            fontSize = 10.sp,
-                                                            fontWeight = FontWeight.Bold
-                                                        )
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                } else if (textSubTab == "sticker" || textSubTab == "pip") {
-                                    // Real Picture-in-Picture Image Overlay Picker + Stickers
-                                    Text(
-                                        text = "PICTURE-IN-PICTURE (IMAGE OVERLAY)",
-                                        color = TextMuted,
-                                        fontSize = 9.sp,
-                                        fontWeight = FontWeight.ExtraBold,
-                                        letterSpacing = 0.5.sp,
-                                        modifier = Modifier.padding(bottom = 6.dp)
-                                    )
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                    ) {
-                                        Button(
-                                            onClick = { pipImagePickerLauncher.launch(arrayOf("image/*")) },
-                                            modifier = Modifier
-                                                .weight(1f)
-                                                .heightIn(min = 48.dp)
-                                                .testTag("pick_pip_image_button"),
-                                            colors = ButtonDefaults.buttonColors(containerColor = ElectricBlue, contentColor = Color.White),
-                                            shape = RoundedCornerShape(12.dp)
-                                        ) {
-                                            Icon(Icons.Default.PhotoLibrary, contentDescription = null, modifier = Modifier.size(16.dp))
-                                            Spacer(modifier = Modifier.width(6.dp))
-                                            Text(
-                                                text = if (pipOverlayUri != null) "Replace PiP Image" else "Add PiP Image",
-                                                fontSize = 12.sp,
-                                                fontWeight = FontWeight.Bold
-                                            )
-                                        }
-                                        if (pipOverlayUri != null) {
-                                            OutlinedButton(
-                                                onClick = {
-                                                    pushStateSnapshot()
-                                                    pipOverlayUri = null
-                                                    pipOverlayBitmap = null
-                                                },
-                                                modifier = Modifier
-                                                    .heightIn(min = 48.dp)
-                                                    .testTag("clear_pip_image_button"),
-                                                shape = RoundedCornerShape(12.dp),
-                                                border = androidx.compose.foundation.BorderStroke(1.dp, RadiantPink)
-                                            ) {
-                                                Text("Remove", color = RadiantPink, fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                                            }
-                                        }
-                                    }
-
-                                    Spacer(modifier = Modifier.height(10.dp))
-
-                                    Text(
-                                        text = "STICKERS & BADGES",
-                                        color = TextMuted,
-                                        fontSize = 9.sp,
-                                        fontWeight = FontWeight.ExtraBold,
-                                        letterSpacing = 0.5.sp,
-                                        modifier = Modifier.padding(bottom = 4.dp)
-                                    )
-                                    val stickers = listOf(
-                                        "🔥", "✨", "🚀", "❤️", "⚡", "🎬", "🌟", "💯", "💥", "🎉",
-                                        "👑", "🎯", "🔔", "📸", "🎭", "🍕", "🎈", "🕶️", "🎮", "🎵",
-                                        "🏆", "🦾", "👾", "🦊", "🐯", "🐼", "🌍", "🌈", "⛈️", "💫",
-                                        "🍿", "🍩", "🧁", "🎧", "🎤", "🧩", "💘", "📣"
-                                    )
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .horizontalScroll(rememberScrollState()),
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        stickers.forEach { emoji ->
-                                            val isSelected = stickerEmoji == emoji
-                                            Box(
-                                                modifier = Modifier
-                                                    .minimumInteractiveComponentSize()
-                                                    .size(36.dp)
-                                                    .clip(RoundedCornerShape(8.dp))
-                                                    .background(
-                                                        if (isSelected) goldAccent.copy(alpha = 0.3f)
-                                                        else CharcoalSurface
-                                                    )
-                                                    .border(
-                                                        width = if (isSelected) 1.5.dp else 0.5.dp,
-                                                        color = if (isSelected) goldAccent else GlassBorder,
-                                                        shape = RoundedCornerShape(8.dp)
-                                                    )
-                                                    .clickable {
-                                                        pushStateSnapshot()
-                                                        stickerEmoji = if (stickerEmoji == emoji) "" else emoji
-                                                    },
-                                                contentAlignment = Alignment.Center
-                                            ) {
-                                                Text(text = emoji, fontSize = 16.sp)
-                                            }
-                                        }
-                                    }
-                                } else {
-                                    // Keyframe Motion Properties Panel
-                                    Column(
-                                        modifier = Modifier.fillMaxWidth()
-                                    ) {
-                                        // Quick Presets Row
-                                        Text(
-                                            text = "ANIMATION PRESETS",
-                                            color = TextMuted,
-                                            fontSize = 9.sp,
-                                            fontWeight = FontWeight.ExtraBold,
-                                            letterSpacing = 0.5.sp,
-                                            modifier = Modifier.padding(bottom = 4.dp)
-                                        )
-                                        Row(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.spacedBy(4.dp)
-                                        ) {
-                                            val presets = listOf("Reset", "Pop Zoom", "Spin 360", "Fly In")
-                                            presets.forEach { preset ->
-                                                Box(
-                                                    modifier = Modifier
-                                                        .weight(1f)
-                                                        .clip(RoundedCornerShape(8.dp))
-                                                        .background(CharcoalSurface)
-                                                        .border(0.5.dp, GlassBorder, RoundedCornerShape(8.dp))
-                                                        .clickable {
-                                                            pushStateSnapshot()
-                                                            val dur = videoDurationMs.coerceAtLeast(1000L)
-                                                            when (preset) {
-                                                                "Reset" -> {
-                                                                    keyframes.clear()
-                                                                    keyframes.add(Keyframe(0L, 0f, 0f, 1f, 0f))
-                                                                    keyframes.add(Keyframe(dur, 0f, 0f, 1f, 0f))
-                                                                }
-                                                                "Pop Zoom" -> {
-                                                                    keyframes.clear()
-                                                                    keyframes.add(Keyframe(0L, 0f, 0f, 0.4f, 0f))
-                                                                    keyframes.add(Keyframe((dur * 0.35f).toLong(), 0f, 0f, 1.4f, 0f))
-                                                                    keyframes.add(Keyframe((dur * 0.70f).toLong(), 0f, 0f, 1.0f, 0f))
-                                                                    keyframes.add(Keyframe(dur, 0f, 0f, 1.0f, 0f))
-                                                                }
-                                                                "Spin 360" -> {
-                                                                    keyframes.clear()
-                                                                    keyframes.add(Keyframe(0L, 0f, 0f, 1f, 0f))
-                                                                    keyframes.add(Keyframe(dur, 0f, 0f, 1f, 360f))
-                                                                }
-                                                                "Fly In" -> {
-                                                                    keyframes.clear()
-                                                                    keyframes.add(Keyframe(0L, -140f, 0f, 0.7f, -15f))
-                                                                    keyframes.add(Keyframe((dur * 0.4f).toLong(), 0f, 0f, 1.1f, 0f))
-                                                                    keyframes.add(Keyframe(dur, 0f, 0f, 1.0f, 0f))
-                                                                }
-                                                            }
-                                                        }
-                                                        .padding(vertical = 5.dp),
-                                                    contentAlignment = Alignment.Center
-                                                ) {
-                                                    Text(
-                                                        text = preset,
-                                                        color = cyanAccent,
-                                                        fontSize = 10.sp,
-                                                        fontWeight = FontWeight.SemiBold
-                                                    )
-                                                }
-                                            }
-                                        }
-
-                                        Spacer(modifier = Modifier.height(10.dp))
-
-                                        // 4 Properties Sliders for active/live Keyframe: X, Y, Scale, Rotation
-                                        // 1. Position X Slider
-                                        Row(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.SpaceBetween,
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            Text(
-                                                text = "Position X",
-                                                color = TextSecondary,
-                                                fontSize = 11.sp,
-                                                fontWeight = FontWeight.SemiBold
-                                            )
-                                            Text(
-                                                text = "${liveKeyframe.x.toInt()} dp",
-                                                color = cyanAccent,
-                                                fontSize = 11.sp,
-                                                fontWeight = FontWeight.Bold
-                                            )
-                                        }
-                                        Slider(
-                                            value = liveKeyframe.x.coerceIn(-150f, 150f),
-                                            onValueChange = { newX ->
-                                                val playhead = currentPlayheadMs
-                                                val existingIndex = keyframes.indexOfFirst { kotlin.math.abs(it.timeMs - playhead) < 150L }
-                                                if (existingIndex >= 0) {
-                                                    keyframes[existingIndex] = keyframes[existingIndex].copy(x = newX)
-                                                } else {
-                                                    keyframes.add(Keyframe(playhead, newX, liveKeyframe.y, liveKeyframe.scale, liveKeyframe.rotation))
-                                                    keyframes.sortBy { it.timeMs }
-                                                }
-                                                selectedKeyframeTimeMs = playhead
-                                            },
-                                            valueRange = -150f..150f,
-                                            colors = SliderDefaults.colors(
-                                                thumbColor = cyanAccent,
-                                                activeTrackColor = cyanAccent,
-                                                inactiveTrackColor = CharcoalSurface
-                                            ),
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .testTag("keyframe_x_slider")
-                                        )
-
-                                        // 2. Position Y Slider
-                                        Row(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.SpaceBetween,
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            Text(
-                                                text = "Position Y",
-                                                color = TextSecondary,
-                                                fontSize = 11.sp,
-                                                fontWeight = FontWeight.SemiBold
-                                            )
-                                            Text(
-                                                text = "${liveKeyframe.y.toInt()} dp",
-                                                color = cyanAccent,
-                                                fontSize = 11.sp,
-                                                fontWeight = FontWeight.Bold
-                                            )
-                                        }
-                                        Slider(
-                                            value = liveKeyframe.y.coerceIn(-200f, 200f),
-                                            onValueChange = { newY ->
-                                                val playhead = currentPlayheadMs
-                                                val existingIndex = keyframes.indexOfFirst { kotlin.math.abs(it.timeMs - playhead) < 150L }
-                                                if (existingIndex >= 0) {
-                                                    keyframes[existingIndex] = keyframes[existingIndex].copy(y = newY)
-                                                } else {
-                                                    keyframes.add(Keyframe(playhead, liveKeyframe.x, newY, liveKeyframe.scale, liveKeyframe.rotation))
-                                                    keyframes.sortBy { it.timeMs }
-                                                }
-                                                selectedKeyframeTimeMs = playhead
-                                            },
-                                            valueRange = -200f..200f,
-                                            colors = SliderDefaults.colors(
-                                                thumbColor = cyanAccent,
-                                                activeTrackColor = cyanAccent,
-                                                inactiveTrackColor = CharcoalSurface
-                                            ),
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .testTag("keyframe_y_slider")
-                                        )
-
-                                        // 3. Scale Slider
-                                        Row(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.SpaceBetween,
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            Text(
-                                                text = "Scale",
-                                                color = TextSecondary,
-                                                fontSize = 11.sp,
-                                                fontWeight = FontWeight.SemiBold
-                                            )
-                                            Text(
-                                                text = "${"%.2f".format(liveKeyframe.scale)}x",
-                                                color = cyanAccent,
-                                                fontSize = 11.sp,
-                                                fontWeight = FontWeight.Bold
-                                            )
-                                        }
-                                        Slider(
-                                            value = liveKeyframe.scale.coerceIn(0.2f, 3.0f),
-                                            onValueChange = { newScale ->
-                                                val playhead = currentPlayheadMs
-                                                val existingIndex = keyframes.indexOfFirst { kotlin.math.abs(it.timeMs - playhead) < 150L }
-                                                if (existingIndex >= 0) {
-                                                    keyframes[existingIndex] = keyframes[existingIndex].copy(scale = newScale)
-                                                } else {
-                                                    keyframes.add(Keyframe(playhead, liveKeyframe.x, liveKeyframe.y, newScale, liveKeyframe.rotation))
-                                                    keyframes.sortBy { it.timeMs }
-                                                }
-                                                selectedKeyframeTimeMs = playhead
-                                            },
-                                            valueRange = 0.2f..3.0f,
-                                            colors = SliderDefaults.colors(
-                                                thumbColor = cyanAccent,
-                                                activeTrackColor = cyanAccent,
-                                                inactiveTrackColor = CharcoalSurface
-                                            ),
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .testTag("keyframe_scale_slider")
-                                        )
-
-                                        // 4. Rotation Slider
-                                        Row(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.SpaceBetween,
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            Text(
-                                                text = "Rotation",
-                                                color = TextSecondary,
-                                                fontSize = 11.sp,
-                                                fontWeight = FontWeight.SemiBold
-                                            )
-                                            Text(
-                                                text = "${liveKeyframe.rotation.toInt()}°",
-                                                color = cyanAccent,
-                                                fontSize = 11.sp,
-                                                fontWeight = FontWeight.Bold
-                                            )
-                                        }
-                                        Slider(
-                                            value = liveKeyframe.rotation.coerceIn(-180f, 180f),
-                                            onValueChange = { newRot ->
-                                                val playhead = currentPlayheadMs
-                                                val existingIndex = keyframes.indexOfFirst { kotlin.math.abs(it.timeMs - playhead) < 150L }
-                                                if (existingIndex >= 0) {
-                                                    keyframes[existingIndex] = keyframes[existingIndex].copy(rotation = newRot)
-                                                } else {
-                                                    keyframes.add(Keyframe(playhead, liveKeyframe.x, liveKeyframe.y, liveKeyframe.scale, newRot))
-                                                    keyframes.sortBy { it.timeMs }
-                                                }
-                                                selectedKeyframeTimeMs = playhead
-                                            },
-                                            valueRange = -180f..180f,
-                                            colors = SliderDefaults.colors(
-                                                thumbColor = cyanAccent,
-                                                activeTrackColor = cyanAccent,
-                                                inactiveTrackColor = CharcoalSurface
-                                            ),
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .testTag("keyframe_rotation_slider")
-                                        )
-                                    }
-                                }
-                                }
-
-                                Spacer(modifier = Modifier.height(8.dp))
-
-                                // Apply Button to confirm and close Text Panel
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.End
-                                ) {
-                                    Button(
-                                        onClick = {
-                                            pushStateSnapshot()
-                                            activeTool = null
-                                        },
-                                        modifier = Modifier.testTag("apply_text_button"),
-                                        colors = ButtonDefaults.buttonColors(
-                                            containerColor = goldAccent,
-                                            contentColor = Color.Black
-                                        ),
-                                        shape = RoundedCornerShape(14.dp)
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Default.Check,
-                                            contentDescription = null,
-                                            modifier = Modifier.size(16.dp)
-                                        )
-                                        Spacer(modifier = Modifier.width(4.dp))
-                                        Text(
-                                            text = "Apply",
-                                            fontSize = 12.sp,
-                                            fontWeight = FontWeight.Bold
-                                        )
-                                    }
-                                }
-                            }
-                        }
+                                )
+                            },
+                            canUndo = undoStack.isNotEmpty(),
+                            canRedo = redoStack.isNotEmpty(),
+                            onUndo = { handleUndo() },
+                            onRedo = { handleRedo() },
+                            onClose = { activeTool = null },
+                            modifier = Modifier.heightIn(max = maxToolPanelHeight)
+                        )
                     }
 
                     "shayari" -> {
@@ -8170,7 +8628,23 @@ fun VideoEditorScreen(
                                                     .clickable {
                                                         pushStateSnapshot()
                                                         overlayText = quote.text
-                                                        Toast.makeText(context, "Shayari Applied!", Toast.LENGTH_SHORT).show()
+                                                        val maxTotalMs = v1Layout.totalDurationMs.coerceAtLeast(videoDurationMs).coerceAtLeast(3000L)
+                                                        val start = currentTimelineMs.coerceIn(0L, (maxTotalMs - 500L).coerceAtLeast(0L))
+                                                        val shayariLayer = com.example.domain.model.ProjectTextOverlay(
+                                                            id = "txt_shayari_${System.currentTimeMillis().toString().takeLast(5)}",
+                                                            text = quote.text,
+                                                            startMs = start,
+                                                            endMs = (start + 4000L).coerceAtMost(maxTotalMs),
+                                                            fontStyle = "Display",
+                                                            zOrder = multitrackState.textClips.size
+                                                        )
+                                                        multitrackState = multitrackState.copy(
+                                                            textClips = multitrackState.textClips + shayariLayer,
+                                                            selectedTrackId = com.example.engine.TimelineTrackIds.TEXT,
+                                                            selectedItemId = shayariLayer.id
+                                                        )
+                                                        selectedTextLayerId = shayariLayer.id
+                                                        Toast.makeText(context, "Shayari Added as Text Layer!", Toast.LENGTH_SHORT).show()
                                                     }
                                                     .padding(12.dp)
                                             ) {
@@ -9244,7 +9718,18 @@ fun VideoEditorScreen(
                                     pushStateSnapshot()
                                     activeTool = "smart_cut"
                                 },
-                                isSmartCutActive = activeSmartCut.selectedCutSegments().isNotEmpty() || activeSmartCut.appliedCutSegments().isNotEmpty()
+                                isSmartCutActive = activeSmartCut.selectedCutSegments().isNotEmpty() || activeSmartCut.appliedCutSegments().isNotEmpty(),
+                                onAudioStudioClick = {
+                                    pushStateSnapshot()
+                                    activeTool = "audio_studio"
+                                },
+                                isAudioStudioActive = activeTool == "audio_studio",
+                                onColorGradingClick = {
+                                    pushStateSnapshot()
+                                    colorGradingBeforeOpen = activeColorGrading
+                                    activeTool = "color_grading"
+                                },
+                                isColorGradingActive = activeTool == "color_grading" || activeColorGrading.hasActiveGrading()
                             )
                         } else {
                             CapCutMainBottomToolbar(
@@ -9260,12 +9745,22 @@ fun VideoEditorScreen(
                                         "newton" -> activeTool = "newton"
                                         "audio" -> activeTool = "music"
                                         "text" -> {
+                                            if (multitrackState.textClips.isEmpty()) {
+                                                val seeded = com.example.domain.model.ProjectTextOverlay(
+                                                    id = "txt_seed",
+                                                    text = overlayText,
+                                                    startMs = 0L,
+                                                    endMs = v1Layout.totalDurationMs.coerceAtLeast(videoDurationMs).coerceAtLeast(3000L)
+                                                )
+                                                multitrackState = multitrackState.copy(textClips = listOf(seeded))
+                                                selectedTextLayerId = seeded.id
+                                            } else if (selectedTextLayerId.isBlank()) {
+                                                selectedTextLayerId = multitrackState.textClips.first().id
+                                            }
                                             activeTool = "text"
-                                            textSubTab = "style"
                                         }
                                         "overlay" -> {
-                                            activeTool = "text"
-                                            textSubTab = "sticker"
+                                            activeTool = "overlay"
                                         }
                                         "ai_director" -> showAiDirectorModal = true
                                         "effects" -> activeTool = "effects"
@@ -9285,6 +9780,53 @@ fun VideoEditorScreen(
                             )
                         }
                     }
+                }
+            }
+                }
+            }
+
+            when {
+                isFullscreenPreview -> {
+                    previewPane(
+                        Modifier
+                            .fillMaxWidth()
+                            .weight(1f)
+                    )
+                }
+                isSideBySide -> {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f)
+                            .padding(horizontal = 8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        previewPane(
+                            Modifier
+                                .weight(1.05f)
+                                .fillMaxHeight()
+                        )
+                        Column(
+                            modifier = Modifier
+                                .weight(0.95f)
+                                .fillMaxHeight(),
+                            verticalArrangement = Arrangement.SpaceBetween,
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            controlsPane()
+                        }
+                    }
+                }
+                else -> {
+                    previewPane(
+                        Modifier
+                            .fillMaxWidth()
+                            .weight(1f)
+                            .heightIn(min = minPreviewHeight)
+                    )
+                    Spacer(modifier = Modifier.height(2.dp))
+                    controlsPane()
                 }
             }
             }
@@ -9336,51 +9878,6 @@ fun VideoEditorScreen(
                     Toast.makeText(context, "Customize AI Director Options ⚙️", Toast.LENGTH_SHORT).show()
                 }
             )
-        }
-
-        // AI Cutout Processing Dialog Overlay with CircularProgressIndicator
-        if (isCutoutProcessing) {
-            Dialog(onDismissRequest = { isCutoutProcessing = false }) {
-                Surface(
-                    shape = RoundedCornerShape(24.dp),
-                    color = CharcoalSurface,
-                    border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFF00E676).copy(alpha = 0.6f)),
-                    modifier = Modifier.fillMaxWidth(0.9f)
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(24.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.Center
-                    ) {
-                        CircularProgressIndicator(
-                            color = Color(0xFF00E676),
-                            trackColor = CharcoalSurfaceVariant,
-                            strokeWidth = 5.dp,
-                            modifier = Modifier.size(56.dp)
-                        )
-
-                        Spacer(modifier = Modifier.height(18.dp))
-
-                        Text(
-                            text = "AI Background Cutout",
-                            color = TextPrimary,
-                            fontSize = 17.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-
-                        Spacer(modifier = Modifier.height(6.dp))
-
-                        Text(
-                            text = cutoutProgressMsg.ifBlank { "Processing MediaPipe & ML Kit Selfie Segmentation..." },
-                            color = TextSecondary,
-                            fontSize = 12.sp,
-                            textAlign = TextAlign.Center
-                        )
-                    }
-                }
-            }
         }
 
         // Export Progress Dialog Overlay with real progress, status, and Cancel button

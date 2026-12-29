@@ -2,55 +2,104 @@ package com.example.engine
 
 import android.graphics.Bitmap
 import android.graphics.Color
-import kotlin.math.*
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.pow
+import kotlin.math.roundToInt
+import kotlin.math.sin
+import kotlin.math.sqrt
 
 /**
- * Genuine real-time and export pixel-level color grading engine.
- * Implements exposure, contrast, saturation, temperature, tint, highlights, shadows,
- * whites, blacks, vibrance, gamma, gain, lift, hue, vignette, fade, sharpen, film grain,
- * full 8-range HSL color adjustments, RGB master and individual channel curves, and shadows/midtones/highlights color wheels.
+ * Single source of truth for StoryForge's SERP Pro Color Grading math.
+ * Used directly by CPU frame grading and mirrored identically by [SerpColorGradingGlEffect]
+ * (Media3 1.5.1 GLSL shader) for real-time preview and real MP4 export.
  */
 object RealColorGradingEngine {
 
+    const val CURVE_LUT_SIZE = 256
+
+    val HSL_CENTER_HUES: FloatArray = floatArrayOf(
+        0f,   // Red
+        30f,  // Orange
+        60f,  // Yellow
+        120f, // Green
+        180f, // Cyan
+        240f, // Blue
+        280f, // Purple
+        315f  // Magenta
+    )
+
     /**
-     * Applies color grading adjustments to a bitmap (used for real-time preview and frame processing).
+     * Builds a 256x1 RGBA LUT combining channel curves with the master curve:
+     * R = master(red(x)), G = master(green(x)), B = master(blue(x)), A = master(x).
+     * Shared directly between CPU grading and the GLSL shader texture upload.
+     */
+    fun buildCurveLut256(curves: ColorCurveConfig): ByteArray {
+        val lut = ByteArray(CURVE_LUT_SIZE * 4)
+        val masterSorted = curves.masterPoints.sortedBy { it.x }
+        val redSorted = curves.redPoints.sortedBy { it.x }
+        val greenSorted = curves.greenPoints.sortedBy { it.x }
+        val blueSorted = curves.bluePoints.sortedBy { it.x }
+
+        for (i in 0 until CURVE_LUT_SIZE) {
+            val x = i.toDouble() / (CURVE_LUT_SIZE - 1).toDouble()
+            val m = evaluateSortedCurve(masterSorted, x).coerceIn(0.0, 1.0)
+            val r = evaluateSortedCurve(masterSorted, evaluateSortedCurve(redSorted, x).coerceIn(0.0, 1.0)).coerceIn(0.0, 1.0)
+            val g = evaluateSortedCurve(masterSorted, evaluateSortedCurve(greenSorted, x).coerceIn(0.0, 1.0)).coerceIn(0.0, 1.0)
+            val b = evaluateSortedCurve(masterSorted, evaluateSortedCurve(blueSorted, x).coerceIn(0.0, 1.0)).coerceIn(0.0, 1.0)
+            val base = i * 4
+            lut[base] = (r * 255.0).roundToInt().coerceIn(0, 255).toByte()
+            lut[base + 1] = (g * 255.0).roundToInt().coerceIn(0, 255).toByte()
+            lut[base + 2] = (b * 255.0).roundToInt().coerceIn(0, 255).toByte()
+            lut[base + 3] = (m * 255.0).roundToInt().coerceIn(0, 255).toByte()
+        }
+        return lut
+    }
+
+    /**
+     * Applies full color grading adjustments to a bitmap (matches [SerpColorGradingGlEffect] math).
      */
     fun applyColorGrading(bitmap: Bitmap, config: ColorGradingConfig): Bitmap {
+        val effective = config.resolveEffectiveConfig()
         val width = bitmap.width
         val height = bitmap.height
         val pixels = IntArray(width * height)
         bitmap.getPixels(pixels, 0, width, 0, 0, width, height)
 
-        val exposureMultiplier = 2.0.pow(config.exposure.toDouble())
-        val contrast = config.contrast.toDouble()
-        val saturation = config.saturation.toDouble()
-        val brightness = config.brightness.toDouble() / 100.0 * 64.0
-        val temp = config.temperature.toDouble() // -1 to 1
-        val tint = config.tint.toDouble()         // -1 to 1
-        val highlights = config.highlights.toDouble() / 100.0
-        val shadows = config.shadows.toDouble() / 100.0
-        val whites = config.whites.toDouble() / 100.0
-        val blacks = config.blacks.toDouble() / 100.0
-        val vibrance = config.vibrance.toDouble() / 100.0
-        val gamma = config.gamma.toDouble()
-        val gain = config.gain.toDouble()
-        val lift = config.lift.toDouble()
-        val fade = config.fade.toDouble() / 100.0
-        val vignette = config.vignette.toDouble() / 100.0
-        val filmGrain = config.filmGrain.toDouble() / 100.0
-        val globalHue = config.hue.toDouble()
+        val exposureMultiplier = 2.0.pow(effective.exposure.toDouble())
+        val contrast = effective.contrast.toDouble()
+        val saturation = effective.saturation.toDouble().coerceAtLeast(0.0)
+        val brightness = effective.brightness.toDouble() / 100.0 * 64.0
+        val temp = effective.temperature.toDouble().coerceIn(-1.0, 1.0)
+        val tint = effective.tint.toDouble().coerceIn(-1.0, 1.0)
+        val highlights = (effective.highlights.toDouble() / 100.0).coerceIn(-1.0, 1.0)
+        val shadows = (effective.shadows.toDouble() / 100.0).coerceIn(-1.0, 1.0)
+        val whites = (effective.whites.toDouble() / 100.0).coerceIn(-1.0, 1.0)
+        val blacks = (effective.blacks.toDouble() / 100.0).coerceIn(-1.0, 1.0)
+        val vibrance = (effective.vibrance.toDouble() / 100.0).coerceIn(-1.0, 1.0)
+        val safeGamma = effective.gamma.toDouble().coerceIn(0.05, 5.0)
+        val invGamma = 1.0 / safeGamma
+        val gain = effective.gain.toDouble().coerceAtLeast(0.0)
+        val lift = effective.lift.toDouble()
+        val fade = (effective.fade.toDouble() / 100.0).coerceIn(0.0, 1.0)
+        val vignette = (effective.vignette.toDouble() / 100.0).coerceIn(0.0, 1.0)
+        val sharpen = (effective.sharpen.toDouble() / 100.0).coerceIn(0.0, 1.0)
+        val filmGrain = (effective.filmGrain.toDouble() / 100.0).coerceIn(0.0, 1.0)
+        val globalHue = effective.hue.toDouble()
+
+        val sw = effective.colorWheels.shadows
+        val mw = effective.colorWheels.midtones
+        val hw = effective.colorWheels.highlights
+
+        val hslRanges = effective.normalizedHslRanges()
+        val hasHslWork = globalHue != 0.0 || hslRanges.any { !it.isDefault() }
+        val hasCustomCurves = !effective.curves.isDefault()
+        val curveLut = if (hasCustomCurves) buildCurveLut256(effective.curves) else null
 
         val cx = width / 2.0
         val cy = height / 2.0
-        val maxDist = sqrt(cx * cx + cy * cy)
-        val random = java.util.Random(42)
-
-        val masterCurve = config.curves.masterPoints
-        val redCurve = config.curves.redPoints
-        val greenCurve = config.curves.greenPoints
-        val blueCurve = config.curves.bluePoints
-
-        val hasCustomCurves = masterCurve.size > 2 || redCurve.size > 2 || greenCurve.size > 2 || blueCurve.size > 2
+        val maxDist = sqrt(cx * cx + cy * cy).coerceAtLeast(1.0)
 
         for (i in pixels.indices) {
             val px = pixels[i]
@@ -73,10 +122,10 @@ object RealColorGradingEngine {
                 g = (g + tint * 20.0).coerceIn(0.0, 255.0)
             }
 
-            // 3. Lift, Gamma, Gain (Color Steering)
-            r = (r / 255.0 * gain + lift).pow(1.0 / gamma) * 255.0
-            g = (g / 255.0 * gain + lift).pow(1.0 / gamma) * 255.0
-            b = (b / 255.0 * gain + lift).pow(1.0 / gamma) * 255.0
+            // 3. Lift, Gamma, Gain (NaN-safe clamping before fractional exponent)
+            r = (r / 255.0 * gain + lift).coerceAtLeast(0.0).pow(invGamma) * 255.0
+            g = (g / 255.0 * gain + lift).coerceAtLeast(0.0).pow(invGamma) * 255.0
+            b = (b / 255.0 * gain + lift).coerceAtLeast(0.0).pow(invGamma) * 255.0
 
             // 4. Contrast
             r = (((r / 255.0 - 0.5) * contrast + 0.5) * 255.0).coerceIn(0.0, 255.0)
@@ -84,8 +133,7 @@ object RealColorGradingEngine {
             b = (((b / 255.0 - 0.5) * contrast + 0.5) * 255.0).coerceIn(0.0, 255.0)
 
             // 5. Highlights, Shadows, Whites, Blacks
-            val lum = 0.299 * r + 0.587 * g + 0.114 * b
-            val normLum = (lum / 255.0).coerceIn(0.0, 1.0)
+            val normLum = ((0.299 * r + 0.587 * g + 0.114 * b) / 255.0).coerceIn(0.0, 1.0)
 
             if (highlights != 0.0 && normLum > 0.5) {
                 val factor = 1.0 + (normLum - 0.5) * highlights * 0.6
@@ -99,18 +147,30 @@ object RealColorGradingEngine {
                 g = (g * factor).coerceIn(0.0, 255.0)
                 b = (b * factor).coerceIn(0.0, 255.0)
             }
+            if (whites != 0.0) {
+                val whiteMask = smoothstep(0.55, 1.0, normLum)
+                val delta = whites * whiteMask * 0.45 * 255.0
+                r = (r + delta).coerceIn(0.0, 255.0)
+                g = (g + delta).coerceIn(0.0, 255.0)
+                b = (b + delta).coerceIn(0.0, 255.0)
+            }
+            if (blacks != 0.0) {
+                val blackMask = 1.0 - smoothstep(0.0, 0.45, normLum)
+                val delta = blacks * blackMask * 0.45 * 255.0
+                r = (r + delta).coerceIn(0.0, 255.0)
+                g = (g + delta).coerceIn(0.0, 255.0)
+                b = (b + delta).coerceIn(0.0, 255.0)
+            }
 
-            // 6. Color Wheels (Shadows, Midtones, Highlights)
-            val sw = config.colorWheels.shadows
-            val mw = config.colorWheels.midtones
-            val hw = config.colorWheels.highlights
+            // 6. Color Wheels (Shadows, Midtones, Highlights — RGB + Luminance)
             val shadowWeight = (1.0 - normLum * 2.0).coerceIn(0.0, 1.0)
             val highlightWeight = ((normLum - 0.5) * 2.0).coerceIn(0.0, 1.0)
             val midtoneWeight = (1.0 - abs(normLum - 0.5) * 2.0).coerceIn(0.0, 1.0)
+            val wheelLumDelta = (sw.luminance * shadowWeight + mw.luminance * midtoneWeight + hw.luminance * highlightWeight) * 0.35
 
-            r += (sw.red * shadowWeight + mw.red * midtoneWeight + hw.red * highlightWeight) * 0.25
-            g += (sw.green * shadowWeight + mw.green * midtoneWeight + hw.green * highlightWeight) * 0.25
-            b += (sw.blue * shadowWeight + mw.blue * midtoneWeight + hw.blue * highlightWeight) * 0.25
+            r = (r + (sw.red * shadowWeight + mw.red * midtoneWeight + hw.red * highlightWeight) * 0.25 + wheelLumDelta).coerceIn(0.0, 255.0)
+            g = (g + (sw.green * shadowWeight + mw.green * midtoneWeight + hw.green * highlightWeight) * 0.25 + wheelLumDelta).coerceIn(0.0, 255.0)
+            b = (b + (sw.blue * shadowWeight + mw.blue * midtoneWeight + hw.blue * highlightWeight) * 0.25 + wheelLumDelta).coerceIn(0.0, 255.0)
 
             // 7. Saturation & Vibrance
             val gray = 0.299 * r + 0.587 * g + 0.114 * b
@@ -118,36 +178,50 @@ object RealColorGradingEngine {
             g = (gray + saturation * (g - gray)).coerceIn(0.0, 255.0)
             b = (gray + saturation * (b - gray)).coerceIn(0.0, 255.0)
 
-            // 8. 8-Range HSL Color Adjustments
-            val hsl = rgbToHsl(r, g, b) // h: 0..360, s: 0..1, l: 0..1
-            var h = hsl[0]
-            var s = hsl[1]
-            var l = hsl[2]
-
-            if (globalHue != 0.0) {
-                h = (h + globalHue + 360.0) % 360.0
+            if (vibrance != 0.0) {
+                val maxC = maxOf(r, g, b) / 255.0
+                val minC = minOf(r, g, b) / 255.0
+                val currSat = (maxC - minC).coerceIn(0.0, 1.0)
+                val vibFactor = (1.0 + vibrance * (1.0 - currSat) * 0.85).coerceAtLeast(0.0)
+                val vGray = 0.299 * r + 0.587 * g + 0.114 * b
+                r = (vGray + vibFactor * (r - vGray)).coerceIn(0.0, 255.0)
+                g = (vGray + vibFactor * (g - vGray)).coerceIn(0.0, 255.0)
+                b = (vGray + vibFactor * (b - vGray)).coerceIn(0.0, 255.0)
             }
 
-            for (range in config.hslRanges) {
-                val centerHue = getHslRangeCenterHue(range.rangeName)
-                val diff = abs(h - centerHue).let { if (it > 180.0) 360.0 - it else it }
-                if (diff < 35.0) {
-                    val weight = (1.0 - (diff / 35.0)).coerceIn(0.0, 1.0)
-                    h = (h + range.hueShift * weight * 0.5 + 360.0) % 360.0
-                    s = (s + (range.saturation / 100.0) * weight * 0.4).coerceIn(0.0, 1.0)
-                    l = (l + (range.lightness / 100.0) * weight * 0.4).coerceIn(0.0, 1.0)
+            // 8. Global Hue & 8-Range HSL Color Adjustments
+            if (hasHslWork) {
+                val hsl = rgbToHsl(r, g, b) // h: 0..360, s: 0..1, l: 0..1
+                var h = hsl[0]
+                var s = hsl[1]
+                var l = hsl[2]
+
+                if (globalHue != 0.0) {
+                    h = ((h + globalHue) % 360.0 + 360.0) % 360.0
                 }
-            }
-            val adjustedRgb = hslToRgb(h, s, l)
-            r = adjustedRgb[0]
-            g = adjustedRgb[1]
-            b = adjustedRgb[2]
 
-            // 9. RGB Curves
-            if (hasCustomCurves) {
-                r = evaluateCurve(masterCurve, evaluateCurve(redCurve, r / 255.0)) * 255.0
-                g = evaluateCurve(masterCurve, evaluateCurve(greenCurve, g / 255.0)) * 255.0
-                b = evaluateCurve(masterCurve, evaluateCurve(blueCurve, b / 255.0)) * 255.0
+                for (range in hslRanges) {
+                    if (range.isDefault()) continue
+                    val centerHue = getHslRangeCenterHue(range.rangeName)
+                    val diff = abs(h - centerHue).let { if (it > 180.0) 360.0 - it else it }
+                    if (diff < 35.0) {
+                        val weight = (1.0 - (diff / 35.0)).coerceIn(0.0, 1.0)
+                        h = ((h + range.hueShift * weight * 0.5) % 360.0 + 360.0) % 360.0
+                        s = (s + (range.saturation / 100.0) * weight * 0.4).coerceIn(0.0, 1.0)
+                        l = (l + (range.lightness / 100.0) * weight * 0.4).coerceIn(0.0, 1.0)
+                    }
+                }
+                val adjustedRgb = hslToRgb(h, s, l)
+                r = adjustedRgb[0]
+                g = adjustedRgb[1]
+                b = adjustedRgb[2]
+            }
+
+            // 9. RGB & Master Curves (via shared 256-entry LUT matching GLSL texture)
+            if (curveLut != null) {
+                r = sampleCurveLut(curveLut, r / 255.0, 0) * 255.0
+                g = sampleCurveLut(curveLut, g / 255.0, 1) * 255.0
+                b = sampleCurveLut(curveLut, b / 255.0, 2) * 255.0
             }
 
             // 10. Fade
@@ -157,34 +231,99 @@ object RealColorGradingEngine {
                 b = (b + (255.0 - b) * fade * 0.15).coerceIn(0.0, 255.0)
             }
 
-            // 11. Vignette
+            // 11. Vignette (fixed single /100 normalization)
             if (vignette > 0.0) {
                 val xCoord = i % width
                 val yCoord = i / width
-                val dist = sqrt((xCoord - cx).pow(2) + (yCoord - cy).pow(2))
-                val vigFactor = (1.0 - (dist / maxDist) * (vignette * 0.01)).coerceIn(0.2, 1.0)
+                val dist = sqrt((xCoord - cx) * (xCoord - cx) + (yCoord - cy) * (yCoord - cy))
+                val normDist = (dist / maxDist).coerceIn(0.0, 1.0)
+                val vigFactor = (1.0 - normDist.pow(1.6) * vignette * 0.85).coerceIn(0.05, 1.0)
                 r *= vigFactor
                 g *= vigFactor
                 b *= vigFactor
             }
 
-            // 12. Film Grain
+            // 12. Deterministic Film Grain (matches GLSL hash function)
             if (filmGrain > 0.0) {
-                val grainVal = (random.nextDouble() - 0.5) * filmGrain * 18.0
+                val xCoord = i % width
+                val yCoord = i / width
+                val u = xCoord.toDouble() / max(1, width).toDouble()
+                val v = yCoord.toDouble() / max(1, height).toDouble()
+                val grainVal = (deterministicNoise(u, v) - 0.5) * filmGrain * 24.0
                 r = (r + grainVal).coerceIn(0.0, 255.0)
                 g = (g + grainVal).coerceIn(0.0, 255.0)
                 b = (b + grainVal).coerceIn(0.0, 255.0)
             }
 
-            pixels[i] = Color.argb(a, r.roundToInt().coerceIn(0, 255), g.roundToInt().coerceIn(0, 255), b.roundToInt().coerceIn(0, 255))
+            pixels[i] = Color.argb(
+                a,
+                r.roundToInt().coerceIn(0, 255),
+                g.roundToInt().coerceIn(0, 255),
+                b.roundToInt().coerceIn(0, 255)
+            )
+        }
+
+        // 13. Sharpen (4-neighbor unsharp mask kernel matching GLSL shader)
+        val finalPixels = if (sharpen > 0.001 && width >= 3 && height >= 3) {
+            applySharpenPass(pixels, width, height, sharpen * 0.65)
+        } else {
+            pixels
         }
 
         val outBitmap = Bitmap.createBitmap(width, height, bitmap.config ?: Bitmap.Config.ARGB_8888)
-        outBitmap.setPixels(pixels, 0, width, 0, 0, width, height)
+        outBitmap.setPixels(finalPixels, 0, width, 0, 0, width, height)
         return outBitmap
     }
 
-    private fun getHslRangeCenterHue(name: String): Double = when (name.lowercase()) {
+    private fun applySharpenPass(src: IntArray, width: Int, height: Int, amount: Double): IntArray {
+        val dst = src.copyOf()
+        for (y in 1 until height - 1) {
+            val rowOffset = y * width
+            for (x in 1 until width - 1) {
+                val idx = rowOffset + x
+                val c = src[idx]
+                val l = src[idx - 1]
+                val r = src[idx + 1]
+                val u = src[idx - width]
+                val d = src[idx + width]
+
+                val outR = (Color.red(c) * (1.0 + 4.0 * amount) -
+                    (Color.red(l) + Color.red(r) + Color.red(u) + Color.red(d)) * amount)
+                    .roundToInt().coerceIn(0, 255)
+                val outG = (Color.green(c) * (1.0 + 4.0 * amount) -
+                    (Color.green(l) + Color.green(r) + Color.green(u) + Color.green(d)) * amount)
+                    .roundToInt().coerceIn(0, 255)
+                val outB = (Color.blue(c) * (1.0 + 4.0 * amount) -
+                    (Color.blue(l) + Color.blue(r) + Color.blue(u) + Color.blue(d)) * amount)
+                    .roundToInt().coerceIn(0, 255)
+                dst[idx] = Color.argb(Color.alpha(c), outR, outG, outB)
+            }
+        }
+        return dst
+    }
+
+    private fun sampleCurveLut(lut: ByteArray, input01: Double, channel: Int): Double {
+        val pos = input01.coerceIn(0.0, 1.0) * (CURVE_LUT_SIZE - 1)
+        val lo = pos.toInt().coerceIn(0, CURVE_LUT_SIZE - 1)
+        val hi = min(lo + 1, CURVE_LUT_SIZE - 1)
+        val frac = pos - lo
+        val v0 = (lut[lo * 4 + channel].toInt() and 0xFF) / 255.0
+        val v1 = (lut[hi * 4 + channel].toInt() and 0xFF) / 255.0
+        return v0 + (v1 - v0) * frac
+    }
+
+    private fun smoothstep(edge0: Double, edge1: Double, x: Double): Double {
+        val t = ((x - edge0) / (edge1 - edge0).coerceAtLeast(1e-6)).coerceIn(0.0, 1.0)
+        return t * t * (3.0 - 2.0 * t)
+    }
+
+    private fun deterministicNoise(u: Double, v: Double): Double {
+        val dot = u * 12.9898 + v * 78.233
+        val s = sin(dot) * 43758.5453
+        return s - kotlin.math.floor(s)
+    }
+
+    fun getHslRangeCenterHue(name: String): Double = when (name.lowercase()) {
         "red" -> 0.0
         "orange" -> 30.0
         "yellow" -> 60.0
@@ -220,7 +359,7 @@ object RealColorGradingEngine {
     }
 
     private fun hslToRgb(h: Double, s: Double, l: Double): DoubleArray {
-        if (s == 0.0) {
+        if (s <= 0.00001) {
             val v = l * 255.0
             return doubleArrayOf(v, v, v)
         }
@@ -243,9 +382,13 @@ object RealColorGradingEngine {
         return p
     }
 
-    private fun evaluateCurve(points: List<ColorPoint>, input: Double): Double {
+    fun evaluateCurve(points: List<ColorPoint>, input: Double): Double {
         if (points.isEmpty()) return input
-        val sorted = points.sortedBy { it.x }
+        return evaluateSortedCurve(points.sortedBy { it.x }, input)
+    }
+
+    private fun evaluateSortedCurve(sorted: List<ColorPoint>, input: Double): Double {
+        if (sorted.isEmpty()) return input
         if (input <= sorted.first().x) return sorted.first().y.toDouble()
         if (input >= sorted.last().x) return sorted.last().y.toDouble()
 

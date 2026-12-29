@@ -55,8 +55,10 @@ import androidx.compose.ui.unit.sp
 import com.example.engine.BgRemoverConfig
 import com.example.engine.PhotoAdjustments
 import com.example.engine.VisionCutFilterEngine
+import com.example.ui.theme.CyanGlow
 import com.example.ui.theme.ElectricBlue
 import com.example.ui.theme.RadiantPink
+import androidx.compose.ui.text.style.TextOverflow
 import kotlin.math.sin
 import kotlin.random.Random
 
@@ -93,6 +95,7 @@ fun LiveVideoEffectsOverlay(
     adjVignette: Float = 0f,
     adjGrain: Float = 0f,
     compareOriginal: Boolean = false,
+    showHudOverlay: Boolean = true,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -399,32 +402,36 @@ fun LiveVideoEffectsOverlay(
                 }
             }
 
-            // Top-Center High-Tech AI Cutout HUD Pill
-            Surface(
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .padding(top = 14.dp),
-                shape = RoundedCornerShape(20.dp),
-                color = Color.Black.copy(alpha = 0.75f),
-                border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFF00E676))
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+            if (showHudOverlay) {
+                // Top-Center AI Cutout HUD Pill (only when preview guides are enabled)
+                Surface(
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(top = 12.dp),
+                    shape = RoundedCornerShape(16.dp),
+                    color = Color.Black.copy(alpha = 0.72f),
+                    border = androidx.compose.foundation.BorderStroke(1.dp, CyanGlow.copy(alpha = 0.65f))
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .size(8.dp)
-                            .clip(CircleShape)
-                            .background(Color(0xFF00E676))
-                    )
-                    Text(
-                        text = "AI Cutout: ${bgRemoverConfig.mode.uppercase()} • Feather ${bgRemoverConfig.featherAmount}%",
-                        color = Color.White,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold
-                    )
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(6.dp)
+                                .clip(CircleShape)
+                                .background(CyanGlow)
+                        )
+                        Text(
+                            text = "AI Cutout: ${bgRemoverConfig.mode.uppercase()} · Feather ${bgRemoverConfig.featherAmount}%",
+                            color = Color.White,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
             }
         }
@@ -637,155 +644,75 @@ fun LiveVideoEffectsOverlay(
         }
 
         // ---------------------------------------------------------------------
-        // 4. AI PRO ENHANCEMENTS HUD & VISUAL ENGINE
+        // 4. AI PRO ENHANCEMENTS HUD & VISUAL ENGINE (COLLAPSED, GATED BY showHudOverlay)
         // ---------------------------------------------------------------------
-        if (isStabilizationEnabled || isHdEnhancementEnabled || isOpticalFlowEnabled) {
-            Column(
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(12.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-                horizontalAlignment = Alignment.End
-            ) {
-                if (isStabilizationEnabled) {
-                    Surface(
-                        shape = RoundedCornerShape(14.dp),
-                        color = Color.Black.copy(alpha = 0.7f),
-                        border = androidx.compose.foundation.BorderStroke(1.dp, ElectricBlue)
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            Icon(Icons.Default.CenterFocusStrong, contentDescription = null, tint = ElectricBlue, modifier = Modifier.size(13.dp))
-                            Text("AI SteadyCam Locked", color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold)
-                        }
-                    }
-                }
+        if (showHudOverlay) {
+            val activeFxLabels = buildList {
+                if (isStabilizationEnabled) add("SteadyCam")
+                if (isHdEnhancementEnabled) add("HDR Crisp")
+                if (isOpticalFlowEnabled) add("120fps Flow")
+                if (newtonConfig.enabled) add("Newton")
+                if (tiktokWatermarkConfig.enabled) add("Watermark Clean")
+                if (spatial3DConfig.enabled) add("3D Spatial")
+                if (hollywoodLutConfig.enabled) add("3D LUT")
+            }
 
-                if (isHdEnhancementEnabled) {
-                    Surface(
-                        shape = RoundedCornerShape(14.dp),
-                        color = Color.Black.copy(alpha = 0.7f),
-                        border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFFFFD700))
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            Icon(Icons.Default.HighQuality, contentDescription = null, tint = Color(0xFFFFD700), modifier = Modifier.size(13.dp))
-                            Text("AI 4K HDR Crisp", color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold)
-                        }
-                    }
+            if (activeFxLabels.isNotEmpty()) {
+                val summaryText = if (activeFxLabels.size == 1) {
+                    activeFxLabels.first()
+                } else {
+                    "${activeFxLabels.size} FX · ${activeFxLabels.first()}"
                 }
-
-                if (isOpticalFlowEnabled) {
-                    Surface(
-                        shape = RoundedCornerShape(14.dp),
-                        color = Color.Black.copy(alpha = 0.7f),
-                        border = androidx.compose.foundation.BorderStroke(1.dp, RadiantPink)
+                Surface(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(10.dp),
+                    shape = RoundedCornerShape(14.dp),
+                    color = Color.Black.copy(alpha = 0.72f),
+                    border = androidx.compose.foundation.BorderStroke(1.dp, CyanGlow.copy(alpha = 0.65f))
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
                     ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            Icon(Icons.Default.Speed, contentDescription = null, tint = RadiantPink, modifier = Modifier.size(13.dp))
-                            Text("AI 120fps Flow", color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold)
-                        }
-                    }
-                }
-
-                if (newtonConfig.enabled) {
-                    Surface(
-                        shape = RoundedCornerShape(14.dp),
-                        color = Color.Black.copy(alpha = 0.75f),
-                        border = androidx.compose.foundation.BorderStroke(1.dp, ElectricBlue)
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            Icon(Icons.Default.CenterFocusStrong, contentDescription = null, tint = ElectricBlue, modifier = Modifier.size(13.dp))
-                            Text("Newton: ${newtonConfig.presetId.replace('_', ' ').capitalize()}", color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold)
-                        }
-                    }
-                }
-
-                if (tiktokWatermarkConfig.enabled) {
-                    Surface(
-                        shape = RoundedCornerShape(14.dp),
-                        color = Color.Black.copy(alpha = 0.75f),
-                        border = androidx.compose.foundation.BorderStroke(1.dp, RadiantPink)
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            Icon(Icons.Default.AutoAwesome, contentDescription = null, tint = RadiantPink, modifier = Modifier.size(13.dp))
-                            Text("AI Watermark Clean", color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold)
-                        }
-                    }
-                }
-
-                if (spatial3DConfig.enabled) {
-                    Surface(
-                        shape = RoundedCornerShape(14.dp),
-                        color = Color.Black.copy(alpha = 0.75f),
-                        border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFF00E5FF))
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            Icon(Icons.Default.Layers, contentDescription = null, tint = Color(0xFF00E5FF), modifier = Modifier.size(13.dp))
-                            Text("3D Spatial: ${spatial3DConfig.presetId.replace('_', ' ').capitalize()}", color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold)
-                        }
-                    }
-                }
-
-                if (hollywoodLutConfig.enabled) {
-                    Surface(
-                        shape = RoundedCornerShape(14.dp),
-                        color = Color.Black.copy(alpha = 0.75f),
-                        border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFFFFD700))
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            Icon(Icons.Default.MovieFilter, contentDescription = null, tint = Color(0xFFFFD700), modifier = Modifier.size(13.dp))
-                            Text("3D LUT: ${hollywoodLutConfig.selectedLutId.replace('_', ' ').capitalize()}", color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold)
-                        }
+                        Icon(
+                            imageVector = Icons.Default.AutoAwesome,
+                            contentDescription = null,
+                            tint = CyanGlow,
+                            modifier = Modifier.size(12.dp)
+                        )
+                        Text(
+                            text = summaryText,
+                            color = Color.White,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
                 }
             }
 
-            // If stabilization is enabled, show steadycam frame box
+            // If stabilization is enabled, show steadycam frame box guide
             if (isStabilizationEnabled) {
                 Canvas(modifier = Modifier.fillMaxSize()) {
                     val margin = 20f
                     drawRect(
-                        color = ElectricBlue.copy(alpha = 0.4f),
+                        color = CyanGlow.copy(alpha = 0.45f),
                         topLeft = Offset(margin, margin),
                         size = Size(size.width - (margin * 2), size.height - (margin * 2)),
                         style = Stroke(width = 2f)
                     )
                     // Center reticle
                     drawLine(
-                        color = ElectricBlue.copy(alpha = 0.6f),
+                        color = CyanGlow.copy(alpha = 0.65f),
                         start = Offset(center.x - 14f, center.y),
                         end = Offset(center.x + 14f, center.y),
                         strokeWidth = 2f
                     )
                     drawLine(
-                        color = ElectricBlue.copy(alpha = 0.6f),
+                        color = CyanGlow.copy(alpha = 0.65f),
                         start = Offset(center.x, center.y - 14f),
                         end = Offset(center.x, center.y + 14f),
                         strokeWidth = 2f

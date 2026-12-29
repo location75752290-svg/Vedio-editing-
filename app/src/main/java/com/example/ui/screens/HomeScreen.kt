@@ -173,6 +173,7 @@ fun HomeScreen(
     onNavigateToAIDirector: () -> Unit = {},
     onNavigateToCharacterBible: () -> Unit = {},
     onNavigateToBasicEditor: () -> Unit = {},
+    onNavigateToCricketPro: () -> Unit = {},
     repository: VisionCutRepository? = null,
     modifier: Modifier = Modifier
 ) {
@@ -385,7 +386,8 @@ fun HomeScreen(
             onOpenPhotoEditor = onOpenPhotoEditor,
             onNavigateToRemoveBg = onNavigateToRemoveBg,
             onNewProjectClick = onNewProjectClick,
-            onNavigateToBasicEditor = onNavigateToBasicEditor
+            onNavigateToBasicEditor = onNavigateToBasicEditor,
+            onNavigateToCricketPro = onNavigateToCricketPro
         )
 
         Spacer(modifier = Modifier.height(10.dp))

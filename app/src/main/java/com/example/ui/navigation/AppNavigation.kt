@@ -45,6 +45,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -56,6 +57,8 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.domain.repository.CricketProRepository
+import com.example.domain.repository.CricketProRepositoryInterface
 import com.example.domain.repository.ProjectSourceType
 import com.example.domain.repository.RepositoryResult
 import com.example.domain.repository.VisionCutRepository
@@ -63,14 +66,20 @@ import com.example.ui.components.BottomNavBar
 import com.example.ui.components.NavTab
 import com.example.ui.screens.AIDirectorStudioScreen
 import com.example.ui.screens.AIProviderSettingsScreen
+import com.example.ui.screens.AdvancedCricketAnalysisStudioScreen
 import com.example.ui.screens.AiToolsScreen
 import com.example.ui.screens.AudioLabScreen
 import com.example.ui.screens.AutoReframeScreen
 import com.example.ui.screens.BasicEditScreen
+import com.example.ui.screens.BattingAnalysisStudioScreen
+import com.example.ui.screens.BowlingAnalysisStudioScreen
+import com.example.ui.screens.BroadcastProductionStudioScreen
 import com.example.ui.screens.CameraStudioScreen
 import com.example.ui.screens.CharacterBibleScreen
 import com.example.ui.screens.ColorLabScreen
 import com.example.ui.screens.CreatorAIHubScreen
+import com.example.ui.screens.CricketProWorkspaceScreen
+import com.example.ui.screens.CricketTacticalStudioScreen
 import com.example.ui.screens.EffectsStudioScreen
 import com.example.ui.screens.FinalCutComparisonScreen
 import com.example.ui.screens.FinalCutStudioScreen
@@ -89,6 +98,7 @@ import com.example.ui.screens.ProfileScreen
 import com.example.ui.screens.ProjectsScreen
 import com.example.ui.screens.RemoveBackgroundScreen
 import com.example.ui.screens.SmartCutScreen
+import com.example.ui.screens.SmartTrackingStudioScreen
 import com.example.ui.screens.SpeedRampScreen
 import com.example.ui.screens.SplashScreen
 import com.example.ui.screens.TemplatesScreen
@@ -97,6 +107,9 @@ import com.example.ui.screens.TimelineEditorScreen
 import com.example.ui.screens.TransitionStudioScreen
 import com.example.ui.screens.VideoEditorScreen
 import com.example.ui.screens.WelcomeScreen
+import com.example.ui.viewmodel.CricketProViewModel
+import com.example.ui.viewmodel.CricketProViewModelFactory
+import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.ui.theme.CharcoalSurface
 import com.example.ui.theme.ElectricBlue
 import com.example.ui.theme.GlassBorder
@@ -143,7 +156,14 @@ enum class AppScreen {
     AI_PROVIDER_SETTINGS,
     GENERATION_QUEUE,
     BASIC_EDITOR,
-    CAMERA
+    CAMERA,
+    CRICKET_WORKSPACE,
+    CRICKET_BATTING,
+    CRICKET_BOWLING,
+    CRICKET_TACTICAL,
+    CRICKET_TRACKING,
+    CRICKET_ADVANCED,
+    CRICKET_BROADCAST
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -153,10 +173,19 @@ fun AppNavigation(
     initialScreen: AppScreen = AppScreen.SPLASH,
     initialNavTab: NavTab = NavTab.HOME,
     repository: VisionCutRepository? = null,
+    cricketRepository: CricketProRepositoryInterface? = null,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val repo = remember(repository, context) { repository ?: VisionCutRepository(context) }
+    val resolvedCricketRepo = remember(cricketRepository, context) {
+        cricketRepository ?: CricketProRepository(context)
+    }
+    val cricketViewModel: CricketProViewModel = if (cricketRepository != null) {
+        remember(cricketRepository) { CricketProViewModel(cricketRepository) }
+    } else {
+        viewModel(factory = CricketProViewModelFactory(resolvedCricketRepo))
+    }
     var currentScreen by remember { mutableStateOf(initialScreen) }
     var currentNavTab by remember { mutableStateOf(initialNavTab) }
     var showPreviewMenu by remember { mutableStateOf(false) }
@@ -173,6 +202,8 @@ fun AppNavigation(
     var selectedRoomProjectId by remember { mutableStateOf<String?>(null) }
     var selectedRoomProjectTitle by remember { mutableStateOf<String?>(null) }
     var selectedBasicProjectId by remember { mutableStateOf<String?>(null) }
+    var selectedCricketMatchId by rememberSaveable { mutableStateOf<String?>(null) }
+    var selectedCricketPlayerId by rememberSaveable { mutableStateOf<String?>(null) }
     var projectOpenErrorMessage by remember { mutableStateOf<String?>(null) }
 
     val snackbarHostState = remember { SnackbarHostState() }
@@ -305,9 +336,27 @@ fun AppNavigation(
 
     LaunchedEffect(initialVideoUri) {
         if (initialVideoUri != null) {
-            selectedVideoUri = initialVideoUri
-            selectedVideoFileName = getFileNameFromUri(context, initialVideoUri) ?: "Imported Video"
-            currentScreen = AppScreen.VIDEO_EDITOR
+            val persisted = com.example.engine.MediaUriManager.persistOrCopyMediaUri(context, initialVideoUri, "video")
+            activeVcpProjectData = null
+            selectedTtvProjectId = null
+            selectedRoomProjectId = null
+            selectedRoomProjectTitle = null
+            if (!persisted.isPersisted) {
+                selectedVideoUri = null
+                selectedVideoFileName = getFileNameFromUri(context, initialVideoUri) ?: "Imported Video"
+                currentScreen = AppScreen.VIDEO_EDITOR
+                snackbarHostState.showSnackbar(
+                    persisted.warningMessage
+                        ?: "Could not persist access to this video safely. Please choose a local copy or a smaller file."
+                )
+            } else {
+                selectedVideoUri = persisted.effectiveUri
+                selectedVideoFileName = getFileNameFromUri(context, persisted.effectiveUri) ?: "Imported Video"
+                currentScreen = AppScreen.VIDEO_EDITOR
+                persisted.warningMessage?.let { warning ->
+                    snackbarHostState.showSnackbar(warning)
+                }
+            }
         }
     }
 
@@ -317,6 +366,13 @@ fun AppNavigation(
         if (uri != null) {
             scope.launch {
                 val persisted = com.example.engine.MediaUriManager.persistOrCopyMediaUri(context, uri, "video")
+                if (!persisted.isPersisted) {
+                    snackbarHostState.showSnackbar(
+                        persisted.warningMessage
+                            ?: "Could not persist access to this video safely. Refusing to save a temporary reference."
+                    )
+                    return@launch
+                }
                 selectedVideoUri = persisted.effectiveUri
                 selectedVideoFileName = getFileNameFromUri(context, persisted.effectiveUri) ?: "Selected_Video.mp4"
                 activeVcpProjectData = null
@@ -518,6 +574,9 @@ fun AppNavigation(
                                                     selectedVideoFileName = "VisionCut_Demo_Sample.mp4"
                                                 }
                                                 currentScreen = AppScreen.BASIC_EDITOR
+                                            },
+                                            onNavigateToCricketPro = {
+                                                currentScreen = AppScreen.CRICKET_WORKSPACE
                                             }
                                         )
                                     }
@@ -973,6 +1032,101 @@ fun AppNavigation(
                             selectedVideoFileName = fileName
                             currentScreen = AppScreen.VIDEO_EDITOR
                         }
+                    )
+                }
+
+                AppScreen.CRICKET_WORKSPACE -> {
+                    CricketProWorkspaceScreen(
+                        onNavigateBack = { currentScreen = AppScreen.MAIN },
+                        onOpenMatchStudio = { matchId ->
+                            selectedCricketMatchId = matchId
+                            selectedCricketPlayerId = null
+                            cricketViewModel.selectActiveMatch(matchId)
+                        },
+                        viewModel = cricketViewModel,
+                        onOpenBattingStudio = { matchId, playerId ->
+                            selectedCricketMatchId = matchId
+                            selectedCricketPlayerId = playerId
+                            cricketViewModel.selectActiveMatch(matchId)
+                            currentScreen = AppScreen.CRICKET_BATTING
+                        },
+                        onOpenBowlingStudio = { matchId, playerId ->
+                            selectedCricketMatchId = matchId
+                            selectedCricketPlayerId = playerId
+                            cricketViewModel.selectActiveMatch(matchId)
+                            currentScreen = AppScreen.CRICKET_BOWLING
+                        },
+                        onOpenTacticalStudio = { matchId ->
+                            selectedCricketMatchId = matchId
+                            cricketViewModel.selectActiveMatch(matchId)
+                            currentScreen = AppScreen.CRICKET_TACTICAL
+                        },
+                        onOpenTrackingStudio = { matchId ->
+                            selectedCricketMatchId = matchId
+                            cricketViewModel.selectActiveMatch(matchId)
+                            currentScreen = AppScreen.CRICKET_TRACKING
+                        },
+                        onOpenAdvancedStudio = { matchId ->
+                            selectedCricketMatchId = matchId
+                            cricketViewModel.selectActiveMatch(matchId)
+                            currentScreen = AppScreen.CRICKET_ADVANCED
+                        },
+                        onOpenBroadcastStudio = { matchId ->
+                            selectedCricketMatchId = matchId
+                            cricketViewModel.selectActiveMatch(matchId)
+                            currentScreen = AppScreen.CRICKET_BROADCAST
+                        }
+                    )
+                }
+
+                AppScreen.CRICKET_BATTING -> {
+                    BattingAnalysisStudioScreen(
+                        matchId = selectedCricketMatchId.orEmpty(),
+                        onNavigateBack = { currentScreen = AppScreen.CRICKET_WORKSPACE },
+                        viewModel = cricketViewModel,
+                        initialPlayerId = selectedCricketPlayerId
+                    )
+                }
+
+                AppScreen.CRICKET_BOWLING -> {
+                    BowlingAnalysisStudioScreen(
+                        matchId = selectedCricketMatchId.orEmpty(),
+                        onNavigateBack = { currentScreen = AppScreen.CRICKET_WORKSPACE },
+                        viewModel = cricketViewModel,
+                        initialPlayerId = selectedCricketPlayerId
+                    )
+                }
+
+                AppScreen.CRICKET_TACTICAL -> {
+                    CricketTacticalStudioScreen(
+                        matchId = selectedCricketMatchId.orEmpty(),
+                        onNavigateBack = { currentScreen = AppScreen.CRICKET_WORKSPACE },
+                        viewModel = cricketViewModel
+                    )
+                }
+
+                AppScreen.CRICKET_TRACKING -> {
+                    SmartTrackingStudioScreen(
+                        matchId = selectedCricketMatchId.orEmpty(),
+                        onNavigateBack = { currentScreen = AppScreen.CRICKET_WORKSPACE },
+                        viewModel = cricketViewModel,
+                        onOpenAdvancedAnalysis = { currentScreen = AppScreen.CRICKET_ADVANCED }
+                    )
+                }
+
+                AppScreen.CRICKET_ADVANCED -> {
+                    AdvancedCricketAnalysisStudioScreen(
+                        matchId = selectedCricketMatchId.orEmpty(),
+                        onNavigateBack = { currentScreen = AppScreen.CRICKET_WORKSPACE },
+                        viewModel = cricketViewModel
+                    )
+                }
+
+                AppScreen.CRICKET_BROADCAST -> {
+                    BroadcastProductionStudioScreen(
+                        matchId = selectedCricketMatchId.orEmpty(),
+                        onNavigateBack = { currentScreen = AppScreen.CRICKET_WORKSPACE },
+                        viewModel = cricketViewModel
                     )
                 }
             }

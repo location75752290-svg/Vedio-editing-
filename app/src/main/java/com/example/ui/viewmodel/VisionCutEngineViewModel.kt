@@ -14,7 +14,6 @@ import com.example.domain.repository.VisionCutRepository
 import com.example.engine.ActiveRenderState
 import com.example.engine.CloudBackupEngine
 import com.example.engine.GeminiAiIntegrationLayer
-import com.example.engine.MediaCodecVideoExporter
 import com.example.engine.ProcessingState
 import com.example.engine.VideoEditorEngine
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -29,7 +28,6 @@ class VisionCutEngineViewModel(application: Application) : AndroidViewModel(appl
 
     private val engine = VideoEditorEngine()
     private val repository = VisionCutRepository(application)
-    private val mediaCodecExporter = MediaCodecVideoExporter(application)
     private val cloudBackupEngine = CloudBackupEngine(application)
     private val geminiAiLayer = GeminiAiIntegrationLayer()
 

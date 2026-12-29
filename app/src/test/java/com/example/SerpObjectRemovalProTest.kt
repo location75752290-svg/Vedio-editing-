@@ -390,7 +390,7 @@ class SerpObjectRemovalProTest {
 
     @Test
     fun `sidecar persistence, VCP roundtrip, legacy compat, autosave, and Room v6 stay intact`() = runBlocking {
-        assertEquals(6, db.openHelper.readableDatabase.version)
+        assertEquals(7, db.openHelper.readableDatabase.version)
 
         val layer = FrameMaskLayer(
             timeMs = 250L,

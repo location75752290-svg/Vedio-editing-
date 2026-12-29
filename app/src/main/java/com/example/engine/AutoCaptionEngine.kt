@@ -14,7 +14,6 @@ import android.provider.MediaStore
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
@@ -56,47 +55,56 @@ data class CaptionStyleConfig(
     val showBackground: Boolean = true,
     val animation: CaptionAnimation = CaptionAnimation.WORD_HIGHLIGHT,
     val fontSizeSp: Float = 22f,
-    val position: String = "Bottom" // "Top", "Center", "Bottom"
+    val position: String = "Bottom", // "Top", "Center", "Bottom"
+    val outlineEnabled: Boolean = false,
+    val outlineColor: Color = Color.Black,
+    val outlineWidthPx: Float = 4f
 )
 
 object AutoCaptionEngine {
 
     private val ENGLISH_TEMPLATES = listOf(
-        "Welcome to VisionCut AI video studio",
-        "Create cinematic videos with modern effects",
-        "Smart auto captions generated instantly",
-        "Keyframe animation and smooth speed ramps",
-        "Export ultra HD 4K video seamlessly",
-        "Transform your creative storytelling today",
-        "Every cut, transition, and beat in perfect sync",
-        "Next generation mobile video editing"
+        "Welcome to StoryForge video studio",
+        "Edit this draft subtitle to match your clip",
+        "Customize timing, font, and color style",
+        "Add keyframes or adjust animation presets",
+        "Export burned-in subtitles or an SRT file",
+        "Replace this placeholder line with real dialogue",
+        "Tap any caption row to jump to its timestamp",
+        "Offline draft template — no speech-to-text used"
     )
 
     private val URDU_ROMAN_TEMPLATES = listOf(
-        "VisionCut AI me aapka khushamdeed",
-        "Apni videos ko cinematic look dein",
-        "Behtareen auto captions foran tayar",
-        "Professional transitions aur visual effects",
-        "Full HD aur 4K export baghair kisi rukawat",
-        "Apni creativity ko nayi bulandiyon par le jaen",
-        "Har cut aur sound effect mukammal sync me",
-        "Mobile par video editing ka naya andaz"
+        "StoryForge me aapka khushamdeed",
+        "Apni video ke mutabiq yeh draft text tabdeel karein",
+        "Timing, font aur rang apni pasand se set karein",
+        "Keyframe ya animation style apply karein",
+        "Video ke sath captions ya SRT file export karein",
+        "Asli dialogue likhne ke liye is line ko edit karein",
+        "Timestamp par jane ke liye caption par tap karein",
+        "Offline draft template — speech-to-text nahi chala"
     )
 
     private val PASHTO_TEMPLATES = listOf(
-        "VisionCut AI ta harkaale wayo",
-        "Khpala video pa cinematic style jora krai",
-        "Otomatik captions pa asana toge jor shwal",
-        "Khkuli transitions aw pro effects",
-        "Pa 4K khey video saaf export krai",
-        "Khpala qisa pa khkuli andaaz bayan krai",
-        "Har scene aw beat pa nizam sara",
-        "Mobile khey da video editing nawa tajarba"
+        "StoryForge ta harkaale wayo",
+        "Da khpali video mutabiq da draft matan badal krai",
+        "Wakh, font aw rang pa khpala khwakha set krai",
+        "Keyframe ya animation style warkrai",
+        "Captions ya SRT file export krai",
+        "Da asli khabaro dapara da line edit krai",
+        "Da timestamp dapara pa caption tap krai",
+        "Offline draft template — speech-to-text nashwa"
     )
 
     /**
-     * Extracts speech cadence, pauses, and timestamps from video duration & audio stream
-     * Generates structured SRT-style captions with word-level timing.
+     * Honest flag indicating [generateCaptions] currently produces timed offline draft templates
+     * (no on-device or cloud speech-to-text transcription is executed yet).
+     */
+    const val IS_TEMPLATE_DRAFT_MODE: Boolean = true
+
+    /**
+     * Generates timed offline draft caption templates aligned to [durationMs] for manual editing.
+     * Executes immediately without simulated transcription delays.
      */
     suspend fun generateCaptions(
         context: Context,
@@ -118,13 +126,7 @@ object AutoCaptionEngine {
             else -> ENGLISH_TEMPLATES
         }
 
-        // Simulate realistic audio extraction & AI transcription progress
-        for (p in 5..95 step 15) {
-            onProgress(p)
-            delay(120)
-        }
         onProgress(100)
-        delay(100)
 
         val result = mutableListOf<CaptionItem>()
         var currentStart = 200L
@@ -181,6 +183,158 @@ object AutoCaptionEngine {
         val minutes = (totalSeconds / 60) % 60
         val hours = totalSeconds / 3600
         return String.format(Locale.US, "%02d:%02d:%02d,%03d", hours, minutes, seconds, millis)
+    }
+
+    /**
+     * Parses standard SubRip (.srt) text into timed [CaptionItem] objects with word timestamps.
+     */
+    fun parseSrt(rawSrt: String): List<CaptionItem> {
+        if (rawSrt.isBlank()) return emptyList()
+        val normalized = rawSrt.replace("\r\n", "\n").replace("\r", "\n").trim()
+        val blocks = normalized.split(Regex("\n\\s*\n"))
+        val result = mutableListOf<CaptionItem>()
+        val timeRegex = Regex("""(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})\s*-->\s*(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})""")
+
+        for (block in blocks) {
+            val lines = block.lines().map { it.trim() }.filter { it.isNotEmpty() }
+            if (lines.isEmpty()) continue
+            val timingLineIdx = lines.indexOfFirst { timeRegex.containsMatchIn(it) }
+            if (timingLineIdx < 0) continue
+            val match = timeRegex.find(lines[timingLineIdx]) ?: continue
+            val startMs = parseSrtTimeParts(
+                match.groupValues[1],
+                match.groupValues[2],
+                match.groupValues[3],
+                match.groupValues[4]
+            )
+            val endMs = parseSrtTimeParts(
+                match.groupValues[5],
+                match.groupValues[6],
+                match.groupValues[7],
+                match.groupValues[8]
+            ).coerceAtLeast(startMs + 200L)
+            val textLines = lines.drop(timingLineIdx + 1)
+            val captionText = textLines.joinToString(" ").trim()
+            if (captionText.isBlank()) continue
+            result.add(
+                CaptionItem(
+                    id = UUID.randomUUID().toString(),
+                    startMs = startMs,
+                    endMs = endMs,
+                    text = captionText,
+                    words = rebuildWordsForText(captionText, startMs, endMs)
+                )
+            )
+        }
+        return result.sortedBy { it.startMs }
+    }
+
+    private fun parseSrtTimeParts(h: String, m: String, s: String, ms: String): Long {
+        val hours = h.toLongOrNull() ?: 0L
+        val mins = m.toLongOrNull() ?: 0L
+        val secs = s.toLongOrNull() ?: 0L
+        val paddedMs = ms.padEnd(3, '0').take(3).toLongOrNull() ?: 0L
+        return (hours * 3600L + mins * 60L + secs) * 1000L + paddedMs
+    }
+
+    fun rebuildWordsForText(text: String, startMs: Long, endMs: Long): List<WordTimestamp> {
+        val safeStart = startMs.coerceAtLeast(0L)
+        val safeEnd = endMs.coerceAtLeast(safeStart + 100L)
+        val wordsList = text.trim().split(Regex("\\s+")).filter { it.isNotBlank() }
+        if (wordsList.isEmpty()) return emptyList()
+        val totalDur = (safeEnd - safeStart).coerceAtLeast(wordsList.size.toLong())
+        val perWord = totalDur / wordsList.size
+        return wordsList.mapIndexed { idx, w ->
+            val ws = safeStart + idx * perWord
+            val we = if (idx == wordsList.lastIndex) safeEnd else ws + perWord
+            WordTimestamp(word = w, startMs = ws, endMs = we)
+        }
+    }
+
+    fun splitCaptionSegment(
+        captions: List<CaptionItem>,
+        targetId: String,
+        splitAtMs: Long? = null
+    ): List<CaptionItem> {
+        val idx = captions.indexOfFirst { it.id == targetId }
+        if (idx < 0) return captions
+        val target = captions[idx]
+        val dur = target.endMs - target.startMs
+        if (dur < 400L) return captions
+
+        val splitPoint = (splitAtMs ?: (target.startMs + dur / 2L))
+            .coerceIn(target.startMs + 200L, target.endMs - 200L)
+
+        val wordsList = target.text.trim().split(Regex("\\s+")).filter { it.isNotBlank() }
+        val (leftText, rightText) = if (wordsList.size >= 2) {
+            val midWord = (wordsList.size / 2).coerceIn(1, wordsList.size - 1)
+            wordsList.subList(0, midWord).joinToString(" ") to
+                wordsList.subList(midWord, wordsList.size).joinToString(" ")
+        } else {
+            target.text to target.text
+        }
+
+        val left = target.copy(
+            endMs = splitPoint,
+            text = leftText,
+            words = rebuildWordsForText(leftText, target.startMs, splitPoint)
+        )
+        val right = CaptionItem(
+            id = UUID.randomUUID().toString(),
+            startMs = splitPoint,
+            endMs = target.endMs,
+            text = rightText,
+            words = rebuildWordsForText(rightText, splitPoint, target.endMs)
+        )
+        val mutable = captions.toMutableList()
+        mutable[idx] = left
+        mutable.add(idx + 1, right)
+        return mutable
+    }
+
+    fun mergeCaptionWithNext(
+        captions: List<CaptionItem>,
+        targetId: String
+    ): List<CaptionItem> {
+        val sorted = captions.sortedBy { it.startMs }
+        val idx = sorted.indexOfFirst { it.id == targetId }
+        if (idx < 0 || idx >= sorted.lastIndex) return captions
+        val first = sorted[idx]
+        val next = sorted[idx + 1]
+        val mergedText = listOf(first.text.trim(), next.text.trim()).filter { it.isNotEmpty() }.joinToString(" ")
+        val mergedStart = minOf(first.startMs, next.startMs)
+        val mergedEnd = maxOf(first.endMs, next.endMs)
+        val merged = first.copy(
+            startMs = mergedStart,
+            endMs = mergedEnd,
+            text = mergedText,
+            words = rebuildWordsForText(mergedText, mergedStart, mergedEnd)
+        )
+        val out = sorted.toMutableList()
+        out[idx] = merged
+        out.removeAt(idx + 1)
+        return out
+    }
+
+    fun updateCaptionTiming(
+        captions: List<CaptionItem>,
+        targetId: String,
+        newStartMs: Long,
+        newEndMs: Long,
+        maxDurationMs: Long = Long.MAX_VALUE
+    ): List<CaptionItem> {
+        return captions.map { item ->
+            if (item.id != targetId) item
+            else {
+                val safeStart = newStartMs.coerceIn(0L, (maxDurationMs - 200L).coerceAtLeast(0L))
+                val safeEnd = newEndMs.coerceIn(safeStart + 200L, maxDurationMs.coerceAtLeast(safeStart + 200L))
+                item.copy(
+                    startMs = safeStart,
+                    endMs = safeEnd,
+                    words = rebuildWordsForText(item.text, safeStart, safeEnd)
+                )
+            }
+        }.sortedBy { it.startMs }
     }
 
     /**
@@ -329,6 +483,19 @@ object AutoCaptionEngine {
             canvas.drawRoundRect(boxRect, 20f * scale, 20f * scale, bgPaint)
         }
 
+        val outlinePaint = if (style.outlineEnabled && style.outlineWidthPx > 0.2f) {
+            Paint(paint).apply {
+                this.style = Paint.Style.STROKE
+                strokeWidth = style.outlineWidthPx * 2f * scale
+                strokeJoin = Paint.Join.ROUND
+                strokeCap = Paint.Cap.ROUND
+                color = style.outlineColor.toArgb()
+                clearShadowLayer()
+            }
+        } else {
+            null
+        }
+
         // Draw text with selected animation effect
         when (style.animation) {
             CaptionAnimation.WORD_HIGHLIGHT -> {
@@ -337,7 +504,9 @@ object AutoCaptionEngine {
                     val isCurrent = currentMs in wordItem.startMs..wordItem.endMs
                     val wordWithSpace = "${wordItem.word} "
                     val wordPaint = if (isCurrent) highlightPaint else paint
-                    canvas.drawText(wordItem.word, currentX + (paint.measureText(wordItem.word) / 2f), targetY, wordPaint)
+                    val wordCx = currentX + (paint.measureText(wordItem.word) / 2f)
+                    outlinePaint?.let { canvas.drawText(wordItem.word, wordCx, targetY, it) }
+                    canvas.drawText(wordItem.word, wordCx, targetY, wordPaint)
                     currentX += paint.measureText(wordWithSpace)
                 }
             }
@@ -346,6 +515,7 @@ object AutoCaptionEngine {
                 val popScale = 0.8f + (0.2f * progress)
                 canvas.save()
                 canvas.scale(popScale, popScale, safeWidth / 2f, targetY)
+                outlinePaint?.let { canvas.drawText(text, safeWidth / 2f, targetY, it) }
                 canvas.drawText(text, safeWidth / 2f, targetY, highlightPaint)
                 canvas.restore()
             }
@@ -354,9 +524,11 @@ object AutoCaptionEngine {
                 val charProgress = ((currentMs - activeCaption.startMs).toFloat() / totalDuration).coerceIn(0f, 1f)
                 val charCount = (text.length * charProgress).toInt().coerceIn(0, text.length)
                 val visibleText = text.substring(0, charCount)
+                outlinePaint?.let { canvas.drawText(visibleText, safeWidth / 2f, targetY, it) }
                 canvas.drawText(visibleText, safeWidth / 2f, targetY, highlightPaint)
             }
             CaptionAnimation.CLASSIC -> {
+                outlinePaint?.let { canvas.drawText(text, safeWidth / 2f, targetY, it) }
                 canvas.drawText(text, safeWidth / 2f, targetY, paint)
             }
         }

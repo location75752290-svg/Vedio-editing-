@@ -42,7 +42,12 @@ data class Media3VideoExportSpec(
     val bgBlurAmount: Float = 0f,
     val pipOverlayBitmap: Bitmap? = null,
     val freezeFrameBitmap: Bitmap? = null,
-    val freezeFrameOverlayEnabled: Boolean = false
+    val freezeFrameOverlayEnabled: Boolean = false,
+    val proColorGrading: ColorGradingConfig? = null,
+    val clipEffects: com.example.domain.model.ClipEffectsConfig? = null,
+    val fadeInDurationMs: Long = 0L,
+    val fadeOutDurationMs: Long = 0L,
+    val clipDurationMs: Long = 0L
 )
 
 /**
@@ -177,8 +182,17 @@ object Media3ExportEffectBuilder {
         // User Saturation slider applied natively with Media3 HslAdjustment
         createSaturationAdjustment(spec.grade.saturation)?.let { effects.add(it) }
 
+        // 5b. Full SERP Pro Color Grading GLSL shader (single source of truth for preview + MP4 export)
+        val proGrading = spec.proColorGrading
+        val hasProGrading = proGrading != null && proGrading.hasActiveGrading()
+        if (hasProGrading && proGrading != null) {
+            effects.add(SerpColorGradingGlEffect(proGrading))
+        }
+
         // 6. Real Vignette OverlayEffect if active via Filter preset or Vignette slider
-        if (toneMergedGrade.vignette > 2f) {
+        // Skip duplicate vignette overlay when SERP Pro GLSL shader already applies vignette.
+        val proHandlesVignette = hasProGrading && (proGrading?.vignette ?: 0f) > 0f
+        if (!proHandlesVignette && toneMergedGrade.vignette > 2f) {
             runCatching {
                 val vigW = overlayWidth.coerceIn(64, 720)
                 val vigH = overlayHeight.coerceIn(64, 1280)
@@ -202,21 +216,39 @@ object Media3ExportEffectBuilder {
             }
         }
 
-        // 7. Optional GaussianBlur (from Background Blur or Blur FX) + Sharpen micro-contrast
-        if (spec.bgBlurAmount > 1f) {
-            val sigma = (spec.bgBlurAmount / 6f).coerceIn(0.5f, 12f)
+        // 7. Optional GaussianBlur (from Background Blur, Blur FX, or per-clip Blur) + Sharpen micro-contrast
+        val clipBlur = if (spec.clipEffects?.enabled == true) spec.clipEffects.blurAmount else 0f
+        val effectiveBlur = maxOf(spec.bgBlurAmount, clipBlur)
+        if (effectiveBlur > 1f) {
+            val sigma = (effectiveBlur / 6f).coerceIn(0.5f, 12f)
             runCatching { effects.add(GaussianBlur(sigma)) }
         }
-        if (toneMergedGrade.sharpen > 10f) {
+        val proHandlesSharpen = hasProGrading && (proGrading?.sharpen ?: 0f) > 0f
+        if (!proHandlesSharpen && toneMergedGrade.sharpen > 10f) {
             val microContrast = ((toneMergedGrade.sharpen / 100f) * 0.16f).coerceIn(0f, 0.2f)
             effects.add(Contrast(microContrast))
         }
 
-        // 8. CapCut Pro Video FX
-        appendCapCutFxEffects(spec.selectedCapCutFx, effects)
+        // 8. CapCut Pro Video FX (prefer per-clip ClipEffectsConfig if configured)
+        val effectiveCapCutFx = if (spec.clipEffects != null) {
+            if (spec.clipEffects.enabled) spec.clipEffects.capCutFx else "None"
+        } else {
+            spec.selectedCapCutFx
+        }
+        appendCapCutFxEffects(effectiveCapCutFx, effects)
 
-        // 9. Video Transition Effects
-        appendTransitionEffects(spec.transition, effects)
+        // 9. Video Transition Effects (real GLSL boundary fades + legacy single-clip fallback)
+        if (spec.fadeInDurationMs > 0L || spec.fadeOutDurationMs > 0L) {
+            effects.add(
+                ClipBoundaryFadeGlEffect(
+                    fadeInDurationMs = spec.fadeInDurationMs,
+                    fadeOutDurationMs = spec.fadeOutDurationMs,
+                    clipDurationMs = spec.clipDurationMs
+                )
+            )
+        } else {
+            appendTransitionEffects(spec.transition, effects)
+        }
 
         // 10. Optional PiP Image Overlay via OverlayEffect + OverlaySettings
         val pipBmp = spec.pipOverlayBitmap

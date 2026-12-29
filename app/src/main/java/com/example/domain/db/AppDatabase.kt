@@ -22,9 +22,17 @@ import androidx.room.RoomDatabase
         FinalCutReviewEntity::class,
         FinalCutVariantEntity::class,
         FinalCutOperationEntity::class,
-        FinalProductionReportEntity::class
+        FinalProductionReportEntity::class,
+        CricketMatchEntity::class,
+        CricketPlayerEntity::class,
+        CricketAnalysisSessionEntity::class,
+        CricketAnnotationEntity::class,
+        CricketTacticalSessionEntity::class,
+        CricketTrackingSessionEntity::class,
+        CricketBroadcastProjectEntity::class,
+        CricketExportRecordEntity::class
     ],
-    version = 6,
+    version = 7,
     exportSchema = true
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -44,6 +52,7 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun finalCutVariantDao(): FinalCutVariantDao
     abstract fun finalCutOperationDao(): FinalCutOperationDao
     abstract fun finalProductionReportDao(): FinalProductionReportDao
+    abstract fun cricketDao(): CricketDao
 
 
 
@@ -57,7 +66,9 @@ abstract class AppDatabase : RoomDatabase() {
                     context.applicationContext,
                     AppDatabase::class.java,
                     "visioncut_video_editor.db"
-                ).build()
+                )
+                    .addMigrations(*DatabaseMigrations.ALL_MIGRATIONS)
+                    .build()
                 INSTANCE = instance
                 instance
             }

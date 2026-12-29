@@ -454,7 +454,7 @@ class SerpMotionTrackingProTest {
 
     @Test
     fun `sidecar persistence, VCP roundtrip, legacy VCP compat, autosave, and Room v6 hold`() = runBlocking {
-        assertEquals(6, db.openHelper.readableDatabase.version)
+        assertEquals(7, db.openHelper.readableDatabase.version)
 
         val kfs = (0..10).map { i ->
             TrackingKeyframe(i * 100L, i * 100L, 0.2f + i * 0.04f, 0.5f, 0.2f, 0.2f, 0.92f)

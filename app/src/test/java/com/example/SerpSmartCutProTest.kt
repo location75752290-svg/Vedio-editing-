@@ -326,7 +326,7 @@ class SerpSmartCutProTest {
             smartCut = cfg.copy(sidecarFileName = fileName)
         )
         val db = AppDatabase.getDatabase(ctx)
-        assertEquals(6, db.openHelper.readableDatabase.version)
+        assertEquals(7, db.openHelper.readableDatabase.version)
         val repo = VisionCutRepository(ctx)
         val gson = Gson()
         val autoState = VideoEditorAutosaveState(projectData = proj, smartCutJson = gson.toJson(cfg.copy(sidecarFileName = fileName)))

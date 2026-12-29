@@ -17,7 +17,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shadow
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -25,6 +27,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.engine.CaptionAnimation
@@ -69,10 +72,8 @@ fun LiveCaptionPreviewOverlay(
             .padding(top = topPadding, bottom = bottomPadding),
         contentAlignment = alignment
     ) {
-        // Animation calculations
         when (style.animation) {
             CaptionAnimation.WORD_HIGHLIGHT -> {
-                // Karaoke Word-by-Word Highlight using AnnotatedString
                 val words = if (activeCaption.words.isNotEmpty()) activeCaption.words else {
                     activeCaption.text.split(" ").map { WordTimestamp(it, activeCaption.startMs, activeCaption.endMs) }
                 }
@@ -101,16 +102,28 @@ fun LiveCaptionPreviewOverlay(
                 }
 
                 Box(
-                    modifier = Modifier
-                        .then(
-                            if (style.showBackground) {
-                                Modifier
-                                    .clip(RoundedCornerShape(14.dp))
-                                    .background(style.backgroundColor)
-                                    .padding(horizontal = 14.dp, vertical = 6.dp)
-                            } else Modifier
-                        )
+                    modifier = Modifier.then(
+                        if (style.showBackground) {
+                            Modifier
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(style.backgroundColor)
+                                .padding(horizontal = 14.dp, vertical = 6.dp)
+                        } else Modifier
+                    )
                 ) {
+                    if (style.outlineEnabled && style.outlineWidthPx > 0.2f) {
+                        Text(
+                            text = activeCaption.text,
+                            color = style.outlineColor,
+                            fontSize = fontSize,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = fontFamily,
+                            textAlign = TextAlign.Center,
+                            maxLines = 2,
+                            lineHeight = (style.fontSizeSp * 1.3f).sp,
+                            style = TextStyle(drawStyle = Stroke(width = style.outlineWidthPx * 1.8f))
+                        )
+                    }
                     Text(
                         text = annotatedText,
                         fontFamily = fontFamily,
@@ -141,18 +154,14 @@ fun LiveCaptionPreviewOverlay(
                             } else Modifier
                         )
                 ) {
-                    Text(
+                    OutlinedCaptionText(
                         text = activeCaption.text,
-                        color = style.highlightColor,
+                        fillColor = style.highlightColor,
                         fontSize = fontSize,
+                        lineHeight = (style.fontSizeSp * 1.3f).sp,
                         fontWeight = FontWeight.ExtraBold,
                         fontFamily = fontFamily,
-                        textAlign = TextAlign.Center,
-                        maxLines = 2,
-                        lineHeight = (style.fontSizeSp * 1.3f).sp,
-                        style = TextStyle(
-                            shadow = Shadow(color = Color.Black, blurRadius = 10f, offset = Offset(0f, 3f))
-                        )
+                        style = style
                     )
                 }
             }
@@ -164,59 +173,89 @@ fun LiveCaptionPreviewOverlay(
                 val visibleString = activeCaption.text.substring(0, visibleChars)
 
                 Box(
-                    modifier = Modifier
-                        .then(
-                            if (style.showBackground) {
-                                Modifier
-                                    .clip(RoundedCornerShape(14.dp))
-                                    .background(style.backgroundColor)
-                                    .padding(horizontal = 14.dp, vertical = 6.dp)
-                            } else Modifier
-                        )
+                    modifier = Modifier.then(
+                        if (style.showBackground) {
+                            Modifier
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(style.backgroundColor)
+                                .padding(horizontal = 14.dp, vertical = 6.dp)
+                        } else Modifier
+                    )
                 ) {
-                    Text(
+                    OutlinedCaptionText(
                         text = visibleString,
-                        color = style.highlightColor,
+                        fillColor = style.highlightColor,
                         fontSize = fontSize,
+                        lineHeight = (style.fontSizeSp * 1.3f).sp,
                         fontWeight = FontWeight.Bold,
                         fontFamily = fontFamily,
-                        textAlign = TextAlign.Center,
-                        maxLines = 2,
-                        lineHeight = (style.fontSizeSp * 1.3f).sp,
-                        style = TextStyle(
-                            shadow = Shadow(color = Color.Black, blurRadius = 8f, offset = Offset(0f, 2f))
-                        )
+                        style = style
                     )
                 }
             }
 
             CaptionAnimation.CLASSIC -> {
                 Box(
-                    modifier = Modifier
-                        .then(
-                            if (style.showBackground) {
-                                Modifier
-                                    .clip(RoundedCornerShape(14.dp))
-                                    .background(style.backgroundColor)
-                                    .padding(horizontal = 14.dp, vertical = 6.dp)
-                            } else Modifier
-                        )
+                    modifier = Modifier.then(
+                        if (style.showBackground) {
+                            Modifier
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(style.backgroundColor)
+                                .padding(horizontal = 14.dp, vertical = 6.dp)
+                        } else Modifier
+                    )
                 ) {
-                    Text(
+                    OutlinedCaptionText(
                         text = activeCaption.text,
-                        color = style.textColor,
+                        fillColor = style.textColor,
                         fontSize = fontSize,
+                        lineHeight = (style.fontSizeSp * 1.3f).sp,
                         fontWeight = FontWeight.Bold,
                         fontFamily = fontFamily,
-                        textAlign = TextAlign.Center,
-                        maxLines = 2,
-                        lineHeight = (style.fontSizeSp * 1.3f).sp,
-                        style = TextStyle(
-                            shadow = Shadow(color = Color.Black, blurRadius = 8f, offset = Offset(0f, 2f))
-                        )
+                        style = style
                     )
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun OutlinedCaptionText(
+    text: String,
+    fillColor: Color,
+    fontSize: TextUnit,
+    lineHeight: TextUnit,
+    fontWeight: FontWeight,
+    fontFamily: FontFamily,
+    style: CaptionStyleConfig
+) {
+    Box {
+        if (style.outlineEnabled && style.outlineWidthPx > 0.2f) {
+            Text(
+                text = text,
+                color = style.outlineColor,
+                fontSize = fontSize,
+                fontWeight = fontWeight,
+                fontFamily = fontFamily,
+                textAlign = TextAlign.Center,
+                maxLines = 2,
+                lineHeight = lineHeight,
+                style = TextStyle(drawStyle = Stroke(width = style.outlineWidthPx * 1.8f))
+            )
+        }
+        Text(
+            text = text,
+            color = fillColor,
+            fontSize = fontSize,
+            fontWeight = fontWeight,
+            fontFamily = fontFamily,
+            textAlign = TextAlign.Center,
+            maxLines = 2,
+            lineHeight = lineHeight,
+            style = TextStyle(
+                shadow = Shadow(color = Color.Black, blurRadius = 8f, offset = Offset(0f, 2f))
+            )
+        )
     }
 }

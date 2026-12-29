@@ -93,6 +93,10 @@ import kotlinx.coroutines.launch
 import java.util.Locale
 import java.util.UUID
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.material3.minimumInteractiveComponentSize
+
 @Composable
 fun AutoCaptionEditorPanel(
     captions: MutableList<CaptionItem>,
@@ -120,6 +124,28 @@ fun AutoCaptionEditorPanel(
     var isGenerating by remember { mutableStateOf(false) }
     var generationProgress by remember { mutableIntStateOf(0) }
     var editingCaptionId by remember { mutableStateOf<String?>(null) }
+
+    val srtImportLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            runCatching {
+                context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() } ?: ""
+            }.onSuccess { raw ->
+                val parsed = AutoCaptionEngine.parseSrt(raw)
+                if (parsed.isNotEmpty()) {
+                    onSnapshotRequest()
+                    captions.clear()
+                    captions.addAll(parsed)
+                    Toast.makeText(context, "Imported ${parsed.size} captions from SRT", Toast.LENGTH_SHORT).show()
+                } else {
+                    Toast.makeText(context, "No valid SubRip entries found in file", Toast.LENGTH_SHORT).show()
+                }
+            }.onFailure {
+                Toast.makeText(context, "Could not read SRT file", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
 
     val languages = listOf("English", "Urdu Roman", "Pashto")
 
@@ -192,7 +218,7 @@ fun AutoCaptionEditorPanel(
                             fontWeight = FontWeight.Bold
                         )
                         Text(
-                            text = if (captions.isNotEmpty()) "${captions.size} captions • SRT sync" else "AI speech-to-text subtitling",
+                            text = if (captions.isNotEmpty()) "${captions.size} captions • SRT sync" else "Offline draft templates (manual edit)",
                             color = TextSecondary,
                             fontSize = 10.sp
                         )
@@ -208,7 +234,7 @@ fun AutoCaptionEditorPanel(
                         },
                         modifier = Modifier
                             .testTag("toggle_caption_visibility_btn")
-                            .size(32.dp)
+                            .size(48.dp)
                     ) {
                         Icon(
                             imageVector = if (showCaptions) Icons.Default.Visibility else Icons.Default.VisibilityOff,
@@ -225,7 +251,7 @@ fun AutoCaptionEditorPanel(
                         onClick = onClose,
                         modifier = Modifier
                             .testTag("close_captions_panel_btn")
-                            .size(32.dp)
+                            .size(48.dp)
                     ) {
                         Icon(
                             imageVector = Icons.Default.Check,
@@ -353,13 +379,17 @@ fun AutoCaptionEditorPanel(
                                     captions.clear()
                                     captions.addAll(generated)
                                     isGenerating = false
-                                    Toast.makeText(context, "${generated.size} Captions Generated", Toast.LENGTH_SHORT).show()
+                                    Toast.makeText(
+                                        context,
+                                        "Inserted ${generated.size} offline draft captions (edit text before export)",
+                                        Toast.LENGTH_LONG
+                                    ).show()
                                 }
                             },
                             enabled = !isGenerating,
                             modifier = Modifier
                                 .testTag("generate_auto_captions_btn")
-                                .height(32.dp),
+                                .heightIn(min = 48.dp),
                             contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 10.dp, vertical = 2.dp),
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = cyanAccent,
@@ -387,7 +417,7 @@ fun AutoCaptionEditorPanel(
                                 )
                                 Spacer(modifier = Modifier.width(4.dp))
                                 Text(
-                                    text = if (captions.isEmpty()) "Generate AI Captions" else "Regenerate",
+                                    text = if (captions.isEmpty()) "Insert Draft Captions" else "Reset Drafts",
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.Bold
                                 )
@@ -427,7 +457,7 @@ fun AutoCaptionEditorPanel(
                                     fontWeight = FontWeight.SemiBold
                                 )
                                 Text(
-                                    text = "Tap 'Generate AI Captions' to auto-detect speech",
+                                    text = "Tap 'Insert Draft Captions' to add editable timing rows",
                                     color = TextMuted,
                                     fontSize = 10.sp
                                 )
@@ -502,13 +532,13 @@ fun AutoCaptionEditorPanel(
                                                     onClick = {
                                                         editingCaptionId = if (isEditing) null else caption.id
                                                     },
-                                                    modifier = Modifier.size(24.dp)
+                                                    modifier = Modifier.size(48.dp)
                                                 ) {
                                                     Icon(
                                                         imageVector = Icons.Default.Edit,
                                                         contentDescription = "Edit",
                                                         tint = if (isEditing) cyanAccent else TextSecondary,
-                                                        modifier = Modifier.size(14.dp)
+                                                        modifier = Modifier.size(16.dp)
                                                     )
                                                 }
 
@@ -518,13 +548,13 @@ fun AutoCaptionEditorPanel(
                                                         onSnapshotRequest()
                                                         captions.removeAt(index)
                                                     },
-                                                    modifier = Modifier.size(24.dp)
+                                                    modifier = Modifier.size(48.dp)
                                                 ) {
                                                     Icon(
                                                         imageVector = Icons.Default.DeleteOutline,
                                                         contentDescription = "Delete",
                                                         tint = RadiantPink,
-                                                        modifier = Modifier.size(14.dp)
+                                                        modifier = Modifier.size(16.dp)
                                                     )
                                                 }
                                             }
@@ -532,13 +562,16 @@ fun AutoCaptionEditorPanel(
 
                                         if (isEditing) {
                                             Spacer(modifier = Modifier.height(6.dp))
-                                            var editedText by remember { mutableStateOf(caption.text) }
+                                            var editedText by remember(caption.id, caption.text) { mutableStateOf(caption.text) }
                                             OutlinedTextField(
                                                 value = editedText,
                                                 onValueChange = {
                                                     editedText = it
                                                     onSnapshotRequest()
-                                                    captions[index] = caption.copy(text = it)
+                                                    captions[index] = caption.copy(
+                                                        text = it,
+                                                        words = AutoCaptionEngine.rebuildWordsForText(it, caption.startMs, caption.endMs)
+                                                    )
                                                 },
                                                 maxLines = 2,
                                                 colors = OutlinedTextFieldDefaults.colors(
@@ -547,8 +580,102 @@ fun AutoCaptionEditorPanel(
                                                     focusedTextColor = TextPrimary,
                                                     unfocusedTextColor = TextPrimary
                                                 ),
-                                                modifier = Modifier.fillMaxWidth()
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .testTag("caption_edit_field_${index}")
                                             )
+                                            Spacer(modifier = Modifier.height(6.dp))
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .horizontalScroll(rememberScrollState()),
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                OutlinedButton(
+                                                    onClick = {
+                                                        onSnapshotRequest()
+                                                        val nextList = AutoCaptionEngine.updateCaptionTiming(
+                                                            captions.toList(),
+                                                            caption.id,
+                                                            (caption.startMs - 100L).coerceAtLeast(0L),
+                                                            caption.endMs,
+                                                            videoDurationMs.coerceAtLeast(caption.endMs)
+                                                        )
+                                                        captions.clear(); captions.addAll(nextList)
+                                                    },
+                                                    modifier = Modifier.heightIn(min = 48.dp).testTag("caption_start_minus_${index}")
+                                                ) { Text("-0.1s In", fontSize = 10.sp) }
+
+                                                OutlinedButton(
+                                                    onClick = {
+                                                        onSnapshotRequest()
+                                                        val nextList = AutoCaptionEngine.updateCaptionTiming(
+                                                            captions.toList(),
+                                                            caption.id,
+                                                            caption.startMs + 100L,
+                                                            caption.endMs,
+                                                            videoDurationMs.coerceAtLeast(caption.endMs)
+                                                        )
+                                                        captions.clear(); captions.addAll(nextList)
+                                                    },
+                                                    modifier = Modifier.heightIn(min = 48.dp).testTag("caption_start_plus_${index}")
+                                                ) { Text("+0.1s In", fontSize = 10.sp) }
+
+                                                OutlinedButton(
+                                                    onClick = {
+                                                        onSnapshotRequest()
+                                                        val nextList = AutoCaptionEngine.updateCaptionTiming(
+                                                            captions.toList(),
+                                                            caption.id,
+                                                            caption.startMs,
+                                                            caption.endMs - 100L,
+                                                            videoDurationMs.coerceAtLeast(caption.endMs)
+                                                        )
+                                                        captions.clear(); captions.addAll(nextList)
+                                                    },
+                                                    modifier = Modifier.heightIn(min = 48.dp).testTag("caption_end_minus_${index}")
+                                                ) { Text("-0.1s Out", fontSize = 10.sp) }
+
+                                                OutlinedButton(
+                                                    onClick = {
+                                                        onSnapshotRequest()
+                                                        val nextList = AutoCaptionEngine.updateCaptionTiming(
+                                                            captions.toList(),
+                                                            caption.id,
+                                                            caption.startMs,
+                                                            caption.endMs + 100L,
+                                                            videoDurationMs.coerceAtLeast(caption.endMs + 100L)
+                                                        )
+                                                        captions.clear(); captions.addAll(nextList)
+                                                    },
+                                                    modifier = Modifier.heightIn(min = 48.dp).testTag("caption_end_plus_${index}")
+                                                ) { Text("+0.1s Out", fontSize = 10.sp) }
+
+                                                OutlinedButton(
+                                                    onClick = {
+                                                        onSnapshotRequest()
+                                                        val splitAt = if (currentPlayheadMs in (caption.startMs + 200L)..(caption.endMs - 200L)) {
+                                                            currentPlayheadMs
+                                                        } else null
+                                                        val updated = AutoCaptionEngine.splitCaptionSegment(captions.toList(), caption.id, splitAt)
+                                                        captions.clear(); captions.addAll(updated)
+                                                    },
+                                                    enabled = (caption.endMs - caption.startMs) >= 400L,
+                                                    modifier = Modifier.heightIn(min = 48.dp).testTag("caption_split_btn_${index}")
+                                                ) { Text("Split", fontSize = 10.sp) }
+
+                                                if (index < captions.lastIndex) {
+                                                    OutlinedButton(
+                                                        onClick = {
+                                                            onSnapshotRequest()
+                                                            val merged = AutoCaptionEngine.mergeCaptionWithNext(captions.toList(), caption.id)
+                                                            captions.clear(); captions.addAll(merged)
+                                                        },
+                                                        modifier = Modifier.heightIn(min = 48.dp).testTag("caption_merge_btn_${index}")
+                                                    ) { Text("Merge Next", fontSize = 10.sp) }
+                                                }
+                                            }
                                         } else {
                                             Text(
                                                 text = caption.text,
@@ -562,42 +689,52 @@ fun AutoCaptionEditorPanel(
                                 }
                             }
 
-                            // Add manual caption button
                             Spacer(modifier = Modifier.height(4.dp))
-                            OutlinedButton(
-                                onClick = {
-                                    onSnapshotRequest()
-                                    val start = currentPlayheadMs
-                                    val end = (start + 2500L).coerceAtMost(videoDurationMs)
-                                    captions.add(
-                                        CaptionItem(
-                                            id = UUID.randomUUID().toString(),
-                                            startMs = start,
-                                            endMs = end,
-                                            text = "New subtitle caption"
-                                        )
-                                    )
-                                    captions.sortBy { it.startMs }
-                                },
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(34.dp),
-                                shape = RoundedCornerShape(10.dp),
-                                border = androidx.compose.foundation.BorderStroke(1.dp, GlassBorder)
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                Icon(
-                                    imageVector = Icons.Default.Add,
-                                    contentDescription = null,
-                                    tint = cyanAccent,
-                                    modifier = Modifier.size(14.dp)
-                                )
-                                Spacer(modifier = Modifier.width(4.dp))
-                                Text(
-                                    text = "Add Caption at Playhead",
-                                    color = TextPrimary,
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.SemiBold
-                                )
+                                OutlinedButton(
+                                    onClick = {
+                                        onSnapshotRequest()
+                                        val start = currentPlayheadMs
+                                        val end = (start + 2500L).coerceAtMost(videoDurationMs.coerceAtLeast(start + 1500L))
+                                        captions.add(
+                                            CaptionItem(
+                                                id = UUID.randomUUID().toString(),
+                                                startMs = start,
+                                                endMs = end,
+                                                text = "New subtitle caption",
+                                                words = AutoCaptionEngine.rebuildWordsForText("New subtitle caption", start, end)
+                                            )
+                                        )
+                                        captions.sortBy { it.startMs }
+                                    },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 48.dp)
+                                        .testTag("add_caption_playhead_btn"),
+                                    shape = RoundedCornerShape(10.dp),
+                                    border = androidx.compose.foundation.BorderStroke(1.dp, GlassBorder)
+                                ) {
+                                    Icon(Icons.Default.Add, contentDescription = null, tint = cyanAccent, modifier = Modifier.size(14.dp))
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text("Add Caption", color = TextPrimary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                                }
+
+                                OutlinedButton(
+                                    onClick = { srtImportLauncher.launch(arrayOf("*/*")) },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 48.dp)
+                                        .testTag("import_srt_btn"),
+                                    shape = RoundedCornerShape(10.dp),
+                                    border = androidx.compose.foundation.BorderStroke(1.dp, cyanAccent.copy(alpha = 0.5f))
+                                ) {
+                                    Icon(Icons.Default.Description, contentDescription = null, tint = cyanAccent, modifier = Modifier.size(14.dp))
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text("Import .SRT", color = TextPrimary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                                }
                             }
                         }
                     }
@@ -724,6 +861,43 @@ fun AutoCaptionEditorPanel(
                                 checkedThumbColor = cyanAccent,
                                 checkedTrackColor = cyanAccent.copy(alpha = 0.3f)
                             )
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Outline Stroke",
+                            color = TextPrimary,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Switch(
+                            checked = captionStyle.outlineEnabled,
+                            onCheckedChange = {
+                                onSnapshotRequest()
+                                onStyleChange(captionStyle.copy(outlineEnabled = it))
+                            },
+                            modifier = Modifier.testTag("caption_outline_switch"),
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = cyanAccent,
+                                checkedTrackColor = cyanAccent.copy(alpha = 0.3f)
+                            )
+                        )
+                    }
+
+                    if (captionStyle.outlineEnabled) {
+                        Slider(
+                            value = captionStyle.outlineWidthPx,
+                            onValueChange = {
+                                onStyleChange(captionStyle.copy(outlineWidthPx = it))
+                            },
+                            valueRange = 1f..10f,
+                            colors = SliderDefaults.colors(thumbColor = cyanAccent, activeTrackColor = cyanAccent),
+                            modifier = Modifier.fillMaxWidth().testTag("caption_outline_width_slider")
                         )
                     }
 
@@ -910,7 +1084,7 @@ fun AutoCaptionEditorPanel(
                                 fontWeight = FontWeight.Bold
                             )
                             Text(
-                                text = "• Hard-burn Subtitles: Captions will be burned directly into the video pixels during video export.\n• Separate .SRT file: Export standard SubRip subtitle track to Downloads/VisionCutAI.",
+                                text = "• Hard-burn Subtitles: Captions will be burned directly into the video pixels during video export.\n• Separate .SRT file: Export standard SubRip subtitle track to Downloads/StoryForge.",
                                 color = TextSecondary,
                                 fontSize = 11.sp,
                                 lineHeight = 15.sp
@@ -923,13 +1097,13 @@ fun AutoCaptionEditorPanel(
                     Button(
                         onClick = {
                             if (captions.isEmpty()) {
-                                Toast.makeText(context, "No captions to export. Generate captions first.", Toast.LENGTH_SHORT).show()
+                                Toast.makeText(context, "No captions to export. Add captions first.", Toast.LENGTH_SHORT).show()
                                 return@Button
                             }
                             scope.launch {
                                 val uri = AutoCaptionEngine.exportSrtFile(context, captions)
                                 if (uri != null) {
-                                    Toast.makeText(context, "SRT file exported to Downloads/VisionCutAI", Toast.LENGTH_LONG).show()
+                                    Toast.makeText(context, "SRT file exported to Downloads/StoryForge", Toast.LENGTH_LONG).show()
                                 } else {
                                     Toast.makeText(context, "Failed to export SRT file", Toast.LENGTH_SHORT).show()
                                 }

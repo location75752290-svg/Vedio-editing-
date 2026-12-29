@@ -64,36 +64,11 @@ fun AIDirectorModal(
 ) {
     if (!isOpen) return
 
-    var isAnalyzing by remember { mutableStateOf(true) }
-    var analysisProgress by remember { mutableFloatStateOf(0f) }
-    var analysisStepText by remember { mutableStateOf("Initializing Gyro Reticle...") }
+    var isAnalyzing by remember { mutableStateOf(false) }
+    var analysisProgress by remember { mutableFloatStateOf(1f) }
+    var analysisStepText by remember { mutableStateOf("Offline preset suggestions ready (no video scan performed)") }
     var previewTab by remember { mutableStateOf("Split") } // "Split", "Before", "After"
     val recommendations = remember { AIDirectorRecommendations() }
-
-    // Simulated Analysis Progress Timer
-    LaunchedEffect(isOpen) {
-        isAnalyzing = true
-        analysisProgress = 0f
-        
-        val steps = listOf(
-            "Scanning Video Lighting & Color Palette..." to 0.2f,
-            "Detecting Audio Tempo & Vocals..." to 0.45f,
-            "Analyzing Subject Motion Vectors..." to 0.70f,
-            "Synthesizing Cinematic Color LUT..." to 0.90f,
-            "Mood Analysis Complete!" to 1.0f
-        )
-
-        for ((stepText, targetProgress) in steps) {
-            analysisStepText = stepText
-            while (analysisProgress < targetProgress) {
-                delay(40)
-                analysisProgress += 0.03f
-            }
-            delay(180)
-        }
-        delay(300)
-        isAnalyzing = false
-    }
 
     // 3-Second Loop Timer for Before/After Preview
     var previewLoopMs by remember { mutableLongStateOf(0L) }
@@ -160,7 +135,7 @@ fun AIDirectorModal(
                                     fontWeight = FontWeight.Bold
                                 )
                                 Text(
-                                    text = if (isAnalyzing) "Smart Mood & Scene Analysis" else "Auto Enhance Recommendations",
+                                    text = "Preset Suggestions (Offline — no video scan)",
                                     color = TextSecondary,
                                     fontSize = 12.sp
                                 )
@@ -170,16 +145,22 @@ fun AIDirectorModal(
                         IconButton(
                             onClick = onDismiss,
                             modifier = Modifier
-                                .size(36.dp)
-                                .clip(CircleShape)
-                                .background(CharcoalSurface)
+                                .size(48.dp)
                                 .testTag("ai_director_close_btn")
                         ) {
-                            Icon(
-                                imageVector = Icons.Default.Close,
-                                contentDescription = "Close",
-                                tint = Color.White
-                            )
+                            Box(
+                                modifier = Modifier
+                                    .size(36.dp)
+                                    .clip(CircleShape)
+                                    .background(CharcoalSurface),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Close,
+                                    contentDescription = "Close",
+                                    tint = Color.White
+                                )
+                            }
                         }
                     }
 

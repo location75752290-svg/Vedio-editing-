@@ -95,7 +95,8 @@ data class VideoEditorAutosaveState(
     @SerializedName("objectRemovalJson") val objectRemovalJson: String = "",
     @SerializedName("smartCutJson") val smartCutJson: String = "",
     @SerializedName("audioStudioJson") val audioStudioJson: String = "",
-    @SerializedName("colorGradingJson") val colorGradingJson: String = ""
+    @SerializedName("colorGradingJson") val colorGradingJson: String = "",
+    @SerializedName("multitrackStateJson") val multitrackStateJson: String = ""
 )
 
 data class SerializableTimelineClip(
